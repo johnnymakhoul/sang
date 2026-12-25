@@ -7,7 +7,7 @@ pub enum Step {
 }
 
 fn help_text() -> str {
-    "Sang — prefix language interpreter (Lex -> Parse -> Sema -> IR -> VM)\n  Expressions:  + 2 2, * + 2 3 4, true, false, not == 1 2\n  Conditionals: if <= n 1 n + fib - n 1 fib - n 2   (ops: < > <= >= == != not)\n  Variables:    let x + 2 3   or   = x 42   (built-ins: ans, pi, e, tau)\n  Functions:    defn sq x * x x   or   defn is_even n == % n 2 0\n  Built-ins:    neg, not, abs, sqrt, pow, min, max, sin, cos, tan, ln, log10, floor, ceil, round\n  Commands:     :ast <expr>  :type <expr>  :ir <expr|fn>  :vars  :fns  :clear  :help  :quit\n"
+    "Sang — prefix language interpreter (Lex -> Parse -> Sema -> Opt -> IR -> VM)\n  Expressions:  + 2 2, * + 2 3 4, true, false, not == 1 2\n  Conditionals: if <= n 1 n + fib - n 1 fib - n 2   (ops: < > <= >= == != not)\n  Variables:    let x + 2 3   or   = x 42   (built-ins: ans, pi, e, tau)\n  Functions:    defn sq x * x x   or   defn is_even n == % n 2 0\n  Built-ins:    neg, not, abs, sqrt, pow, min, max, sin, cos, tan, ln, log10, floor, ceil, round\n  Commands:     :ast <expr>  :type <expr>  :opt <expr>  :ir <expr|fn>  :vars  :fns  :clear  :help  :quit\n"
 }
 
 fn format_vars(env: Env) -> str {
@@ -92,6 +92,17 @@ pub fn eval_line(mut env: Env, raw: str) -> Step {
         }
         return Step.Output { text: "$desc\n" }
     }
+    if line.starts_with(":opt ") {
+        let src = line[5..line.len()].trim()
+        let stmt = parse_with(src, env.arities()) catch {
+            err => return Step.Output { text: format_error(src, err) }
+        }
+        let _ = check_stmt(env.symbols(), stmt) catch {
+            err => return Step.Output { text: format_error(src, err) }
+        }
+        let opt = optimize_stmt(stmt)
+        return Step.Output { text: "${opt.format()}\n" }
+    }
     if line.starts_with(":ir ") {
         let src = line[4..line.len()].trim()
         if env.compiled_fns.get_view(src) is .Some(cfn) {
@@ -103,7 +114,7 @@ pub fn eval_line(mut env: Env, raw: str) -> Step {
         let _ = check_stmt(env.symbols(), stmt) catch {
             err => return Step.Output { text: format_error(src, err) }
         }
-        let chunk = compile_stmt_preview(stmt)
+        let chunk = compile_stmt_preview(optimize_stmt(stmt))
         return Step.Output { text: chunk.disassemble() }
     }
 
@@ -299,14 +310,10 @@ test "VM and tree-walker agree on expressions, conditionals, and recursion" {
 
 test "IR disassembly and :ir command" {
     let env = Env {}
+    // Constant expression folds all the way down to a single PUSH 20 + RETURN.
     match eval_line(mut env, ":ir * + 2 3 4") {
         Step.Output { text } => {
-            assert text.contains("0000  PUSH 2\n")
-            assert text.contains("0001  PUSH 3\n")
-            assert text.contains("0002  ADD\n")
-            assert text.contains("0003  PUSH 4\n")
-            assert text.contains("0004  MUL\n")
-            assert text.contains("0005  RETURN\n")
+            assert text == "0000  PUSH 20\n0001  RETURN\n"
         }
         _ => assert false
     }
@@ -317,6 +324,37 @@ test "IR disassembly and :ir command" {
             assert text.contains("LOAD_LOCAL 0\n")
             assert text.contains("MUL\n")
         }
+        _ => assert false
+    }
+}
+
+test "optimizer folds constants, identities, and dead branches safely" {
+    let env = Env {}
+    let _ = eval_expr(mut env, "let x 7")?
+
+    match eval_line(mut env, ":opt * + 2 3 4") {
+        Step.Output { text } => assert text == "20\n"
+        _ => assert false
+    }
+    match eval_line(mut env, ":opt + * x 1 0") {
+        Step.Output { text } => assert text == "x\n"
+        _ => assert false
+    }
+    match eval_line(mut env, ":opt neg neg x") {
+        Step.Output { text } => assert text == "x\n"
+        _ => assert false
+    }
+    match eval_line(mut env, ":opt if < 1 2 42 / 1 0") {
+        Step.Output { text } => assert text == "42\n"
+        _ => assert false
+    }
+    match eval_line(mut env, ":opt + sqrt 16 abs -5") {
+        Step.Output { text } => assert text == "9\n"
+        _ => assert false
+    }
+    // Impure expressions must not swallow runtime errors.
+    match eval_line(mut env, "* / 1 0 0") {
+        Step.Output { text } => assert text.contains("division by zero")
         _ => assert false
     }
 }

@@ -201,7 +201,8 @@ pub enum EvalOutcome {
 }
 
 pub fn eval_stmt(mut env: Env, stmt: Stmt, checked: CheckedStmt) -> EvalOutcome fails { EvalError } {
-    match stmt {
+    let opt = optimize_stmt(stmt)
+    match opt {
         .Eval { expr } => {
             let chunk = compile_expr(expr)
             let val = vm_run(env, chunk)?

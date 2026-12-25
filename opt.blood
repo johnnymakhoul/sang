@@ -1,0 +1,172 @@
+namespace sang
+
+fn is_pure(expr: Expr) -> bool {
+    match expr {
+        .Num { .. } | .Bool { .. } | .Var { .. } => true
+        .Unary { arg, .. } => is_pure(arg)
+        .Binary { op, left, right, .. } => match op {
+            .Div | .Mod => false
+            _ => is_pure(left) && is_pure(right)
+        }
+        .If { cond, then_br, else_br, .. } => is_pure(cond) && is_pure(then_br) && is_pure(else_br)
+        .Call { .. } => false
+    }
+}
+
+fn fold_binary(op: BinOp, move left: Expr, move right: Expr, span: Span) -> Expr {
+    // Constant folding when both operands are literals.
+    match (left, right) {
+        (.Num { value: a, .. }, .Num { value: b, .. }) => match op {
+            .Add => return Expr.Num { value: a + b, span }
+            .Sub => return Expr.Num { value: a - b, span }
+            .Mul => return Expr.Num { value: a * b, span }
+            .Div if b != 0.0 => return Expr.Num { value: a / b, span }
+            .Mod if b != 0.0 => return Expr.Num { value: a % b, span }
+            .Pow => return Expr.Num { value: std.f64.pow(a, b), span }
+            .Lt => return Expr.Bool { value: a < b, span }
+            .Gt => return Expr.Bool { value: a > b, span }
+            .Le => return Expr.Bool { value: a <= b, span }
+            .Ge => return Expr.Bool { value: a >= b, span }
+            .Eq => return Expr.Bool { value: a == b, span }
+            .Ne => return Expr.Bool { value: a != b, span }
+            _ => {}
+        }
+        (.Bool { value: a, .. }, .Bool { value: b, .. }) => match op {
+            .Eq => return Expr.Bool { value: a == b, span }
+            .Ne => return Expr.Bool { value: a != b, span }
+            _ => {}
+        }
+        _ => {}
+    }
+
+    // Algebraic identities.
+    match op {
+        .Add => {
+            if right is .Num { value, .. } && value == 0.0 {
+                return left
+            }
+            if left is .Num { value, .. } && value == 0.0 {
+                return right
+            }
+        }
+        .Sub => {
+            if right is .Num { value, .. } && value == 0.0 {
+                return left
+            }
+            if left is .Num { value, .. } && value == 0.0 {
+                return Expr.Unary { op: .Neg, arg: right, span }
+            }
+        }
+        .Mul => {
+            if right is .Num { value, .. } && value == 1.0 {
+                return left
+            }
+            if left is .Num { value, .. } && value == 1.0 {
+                return right
+            }
+            if right is .Num { value, .. } && value == 0.0 && is_pure(left) {
+                return Expr.Num { value: 0.0, span }
+            }
+            if left is .Num { value, .. } && value == 0.0 && is_pure(right) {
+                return Expr.Num { value: 0.0, span }
+            }
+        }
+        .Div => {
+            if right is .Num { value, .. } && value == 1.0 {
+                return left
+            }
+        }
+        .Pow => {
+            if right is .Num { value, .. } && value == 1.0 {
+                return left
+            }
+            if right is .Num { value, .. } && value == 0.0 && is_pure(left) {
+                return Expr.Num { value: 1.0, span }
+            }
+        }
+        _ => {}
+    }
+
+    Expr.Binary { op, left, right, span }
+}
+
+pub fn optimize_expr(move expr: Expr) -> Expr {
+    match move expr {
+        .Num { value, span } => Expr.Num { value, span }
+        .Bool { value, span } => Expr.Bool { value, span }
+        .Var { name, span } => Expr.Var { name, span }
+        .Unary { op, arg, span } => {
+            let opt_arg = optimize_expr(move arg)
+            match op {
+                .Neg => match move opt_arg {
+                    .Num { value, .. } => Expr.Num { value: 0.0 - value, span }
+                    .Unary { op: .Neg, arg: inner, .. } => inner.clone()
+                    other => Expr.Unary { op, arg: other, span }
+                }
+                .Not => match move opt_arg {
+                    .Bool { value, .. } => Expr.Bool { value: !value, span }
+                    .Unary { op: .Not, arg: inner, .. } => inner.clone()
+                    other => Expr.Unary { op, arg: other, span }
+                }
+            }
+        }
+        .Binary { op, left, right, span } => {
+            let opt_l = optimize_expr(move left)
+            let opt_r = optimize_expr(move right)
+            fold_binary(op, move opt_l, move opt_r, span)
+        }
+        .If { cond, then_br, else_br, span } => {
+            let opt_c = optimize_expr(move cond)
+            match move opt_c {
+                .Bool { value: true, .. } => optimize_expr(move then_br)
+                .Bool { value: false, .. } => optimize_expr(move else_br)
+                other => Expr.If {
+                    cond: other
+                    then_br: optimize_expr(move then_br)
+                    else_br: optimize_expr(move else_br)
+                    span
+                }
+            }
+        }
+        .Call { name, args, span } => {
+            let opt_args: Vec<Expr> = []
+            let const_vals: Vec<Value> = []
+            let all_const = true
+            for i in 0..args.len() {
+                let oa = optimize_expr(args[i].clone())
+                if oa is .Num { value, .. } {
+                    const_vals.push(Value.Num { value })
+                } else {
+                    all_const = false
+                }
+                opt_args.push(oa)
+            }
+            if all_const && builtin_arity(name) is .Some(arity) && const_vals.len() == arity {
+                let folded = eval_builtin(name, const_vals, span) catch {
+                    EvalError { .. } => return Expr.Call { name, args: opt_args, span }
+                }
+                match folded {
+                    .Num { value } => return Expr.Num { value, span }
+                    .Bool { value } => return Expr.Bool { value, span }
+                }
+            }
+            Expr.Call { name, args: opt_args, span }
+        }
+    }
+}
+
+pub fn optimize_stmt(stmt: Stmt) -> Stmt {
+    match stmt {
+        .Eval { expr } => Stmt.Eval { expr: optimize_expr(expr.clone()) }
+        .Assign { name, expr } => Stmt.Assign { name: name.clone(), expr: optimize_expr(expr.clone()) }
+        .DefFn { def } => Stmt.DefFn {
+            def: FnDef {
+                name: def.name.clone()
+                name_span: def.name_span
+                params: def.params.clone()
+                param_spans: def.param_spans.clone()
+                body: optimize_expr(def.body.clone())
+            }
+        }
+    }
+}
