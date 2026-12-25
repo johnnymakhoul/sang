@@ -70,6 +70,10 @@ pub fn tokenize(src: str) -> Vec<SpannedToken> fails { EvalError } {
         let b = src.byte(i)
         if is_space(b) {
             i += 1
+        } else if b == '#' {
+            while i < n && src.byte(i) != '\n' {
+                i += 1
+            }
         } else if starts_number(src, i) {
             let start = i
             if b == '-' {

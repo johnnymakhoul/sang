@@ -1,0 +1,186 @@
+namespace sang
+
+pub struct FileError {
+    pub path: str
+    pub line_no: u64
+    pub line: str
+    pub err: EvalError
+}
+
+pub fn format_file_error(fe: FileError) -> str {
+    "${fe.path}:${fe.line_no}:\n${format_error(fe.line, fe.err)}"
+}
+
+fn is_blank_or_comment(line: str) -> bool {
+    let trimmed = line.trim()
+    trimmed.is_empty() || trimmed.starts_with("#")
+}
+
+pub fn check_source(path: str, src: str) -> u64 fails { FileError } {
+    let lines = src.lines()
+    let env = Env {}
+    let count: u64 = 0
+
+    for i in 0..lines.len() {
+        let line = lines[i]
+        let line_no = i + 1
+        if is_blank_or_comment(line) {
+            continue
+        }
+        let stmt = parse_with(line, env.arities()) catch {
+            err => fail FileError { path: path.clone(), line_no, line: line.clone(), err }
+        }
+        let checked = check_stmt(env.symbols(), stmt) catch {
+            err => fail FileError { path: path.clone(), line_no, line: line.clone(), err }
+        }
+        // Record declarations in the symbol table without executing anything.
+        match stmt {
+            .DefFn { def } => {
+                let sig = match checked {
+                    .Fn { sig } => sig.clone()
+                    .Value { ty } => FnSig { params: [], ret: ty }
+                }
+                env.fns.insert(def.name.clone(), def.clone())
+                env.fn_sigs.insert(def.name.clone(), sig)
+            }
+            .Assign { name, .. } => {
+                let ty = match checked {
+                    .Value { ty } => ty
+                    .Fn { sig } => sig.ret
+                }
+                let placeholder = match ty {
+                    .Num => Value.Num { value: 0.0 }
+                    .Bool => Value.Bool { value: false }
+                }
+                env.vars.insert(name.clone(), placeholder)
+                env.ans = placeholder
+            }
+            .Eval { .. } => {
+                let ty = match checked {
+                    .Value { ty } => ty
+                    .Fn { sig } => sig.ret
+                }
+                env.ans = match ty {
+                    .Num => Value.Num { value: 0.0 }
+                    .Bool => Value.Bool { value: false }
+                }
+            }
+        }
+        count += 1
+    }
+
+    count
+}
+
+pub fn run_source(path: str, src: str) -> Option<Value> fails { FileError } {
+    let lines = src.lines()
+    let env = Env {}
+    let last: Option<Value> = .None
+
+    for i in 0..lines.len() {
+        let line = lines[i]
+        let line_no = i + 1
+        if is_blank_or_comment(line) {
+            continue
+        }
+        let stmt = parse_with(line, env.arities()) catch {
+            err => fail FileError { path: path.clone(), line_no, line: line.clone(), err }
+        }
+        let checked = check_stmt(env.symbols(), stmt) catch {
+            err => fail FileError { path: path.clone(), line_no, line: line.clone(), err }
+        }
+        let outcome = eval_stmt(mut env, stmt, checked) catch {
+            err => fail FileError { path: path.clone(), line_no, line: line.clone(), err }
+        }
+        if outcome is .Val { value } {
+            last = .Some(value)
+        }
+    }
+
+    last
+}
+
+pub fn compile_source_to_c(path: str, src: str) -> str fails { FileError } {
+    let lines = src.lines()
+    let env = Env {}
+    let entry_chunk: Option<Chunk> = .None
+    let entry_ty: Type = .Num
+
+    for i in 0..lines.len() {
+        let line = lines[i]
+        let line_no = i + 1
+        if is_blank_or_comment(line) {
+            continue
+        }
+        let stmt = parse_with(line, env.arities()) catch {
+            err => fail FileError { path: path.clone(), line_no, line: line.clone(), err }
+        }
+        let checked = check_stmt(env.symbols(), stmt) catch {
+            err => fail FileError { path: path.clone(), line_no, line: line.clone(), err }
+        }
+        let opt = optimize_stmt(stmt)
+        match opt {
+            .DefFn { .. } => {
+                let _ = eval_stmt(mut env, opt, checked) catch {
+                    err => fail FileError { path: path.clone(), line_no, line: line.clone(), err }
+                }
+            }
+            .Assign { expr, .. } => {
+                entry_ty = match checked {
+                    .Value { ty } => ty
+                    .Fn { sig } => sig.ret
+                }
+                entry_chunk = .Some(compile_expr(expr))
+                let _ = eval_stmt(mut env, opt, checked) catch {
+                    err => fail FileError { path: path.clone(), line_no, line: line.clone(), err }
+                }
+            }
+            .Eval { expr } => {
+                entry_ty = match checked {
+                    .Value { ty } => ty
+                    .Fn { sig } => sig.ret
+                }
+                entry_chunk = .Some(compile_expr(expr))
+            }
+        }
+    }
+
+    let .Some(chunk) = entry_chunk else {
+        fail FileError {
+            path: path.clone()
+            line_no: 1
+            line: ""
+            err: EvalError { msg: "program has no entry expression to compile" }
+        }
+    }
+    emit_c_program(env, chunk, entry_ty)
+}
+
+pub fn default_output_path(input: str) -> str {
+    if input.ends_with(".sang") && input.len() > 5 {
+        input[0..(input.len() - 5)].clone()
+    } else {
+        "a.out"
+    }
+}
+
+pub fn build_native(input: str, out_path: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, FileError, std.sys.Nonzero } {
+    let src = std.sys.Fs.read_text(input)?
+    let c_code = compile_source_to_c(input, src)?
+    let c_path = "${out_path}.sang.c"
+    std.sys.write_text(c_path, c_code)?
+    defer {
+        let _ = try std.sys.Fs.remove(c_path)
+    }
+
+    let cmd = std.sys.command("clang")
+    cmd.args.push("-O2")
+    cmd.args.push("-Wall")
+    cmd.args.push("-Wextra")
+    cmd.args.push(c_path.clone())
+    cmd.args.push("-lm")
+    cmd.args.push("-o")
+    cmd.args.push(out_path.clone())
+
+    let _ = std.sys.Process.run(cmd)?
+}
