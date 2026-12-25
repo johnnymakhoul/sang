@@ -49,18 +49,21 @@ fn vm_run_depth(
         fail EvalError { msg: "recursion depth limit exceeded" }
     }
 
+    let cur_chunk = chunk.clone()
+    let cur_locals = locals.clone()
+    let cur_captures = captures.clone()
     let stack: Vec<Value> = []
     let ip: u64 = 0
-    let len = chunk.code.len()
+    let len = cur_chunk.code.len()
 
     while ip < len {
-        let op = chunk.code[ip].clone()
+        let op = cur_chunk.code[ip].clone()
         ip += 1
 
         match op {
             .Push { value } => stack.push(value)
             .PushStr { text } => {
-                maybe_gc(mut env, stack, locals, captures, parent_roots)
+                maybe_gc(mut env, stack, cur_locals, cur_captures, parent_roots)
                 let v = env.heap.alloc_str(text.clone())
                 stack.push(v)
             }
@@ -76,7 +79,7 @@ fn vm_run_depth(
                 for _i in 0..count {
                     let _ = pop_val(mut stack)?
                 }
-                maybe_gc(mut env, stack, locals, captures, parent_roots)
+                maybe_gc(mut env, stack, cur_locals, cur_captures, parent_roots)
                 let v = env.heap.alloc_list(move items)
                 stack.push(v)
             }
@@ -92,21 +95,21 @@ fn vm_run_depth(
                 for _i in 0..capture_count {
                     let _ = pop_val(mut stack)?
                 }
-                maybe_gc(mut env, stack, locals, captures, parent_roots)
+                maybe_gc(mut env, stack, cur_locals, cur_captures, parent_roots)
                 let v = env.heap.alloc_closure(name.clone(), arity, fn_chunk.clone(), move cap_vals)
                 stack.push(v)
             }
             .LoadLocal { slot } => {
-                if slot >= locals.len() {
+                if slot >= cur_locals.len() {
                     fail EvalError { msg: "invalid local slot $slot" }
                 }
-                stack.push(locals[slot])
+                stack.push(cur_locals[slot])
             }
             .LoadCapture { slot } => {
-                if slot >= captures.len() {
+                if slot >= cur_captures.len() {
                     fail EvalError { msg: "invalid capture slot $slot" }
                 }
-                stack.push(captures[slot])
+                stack.push(cur_captures[slot])
             }
             .LoadGlobal { name } => {
                 stack.push(lookup_var(env, name, Span {})?)
@@ -170,13 +173,39 @@ fn vm_run_depth(
                     let _ = pop_val(mut stack)?
                 }
                 let res = if env.compiled_fns.get_cloned(name) is .Some(cfn) {
-                    let child_roots = gather_roots(env, stack, locals, captures, parent_roots)
+                    let child_roots = gather_roots(env, stack, cur_locals, cur_captures, parent_roots)
                     vm_run_depth(mut env, cfn.chunk, args, [], child_roots, depth + 1)?
                 } else {
-                    maybe_gc(mut env, stack, locals, captures, parent_roots)
+                    maybe_gc(mut env, stack, cur_locals, cur_captures, parent_roots)
                     eval_builtin(mut env.heap, name, args, Span {})?
                 }
                 stack.push(res)
+            }
+            .TailCall { name, arity } => {
+                if stack.len() < arity {
+                    fail EvalError { msg: "vm stack underflow calling '$name'" }
+                }
+                let base = stack.len() - arity
+                let args: Vec<Value> = []
+                for i in base..stack.len() {
+                    args.push(stack[i])
+                }
+                for _i in 0..arity {
+                    let _ = pop_val(mut stack)?
+                }
+                if env.compiled_fns.get_cloned(name) is .Some(cfn) {
+                    // Reuse the current VM frame in-place: O(1) stack space!
+                    cur_chunk = cfn.chunk
+                    cur_locals = args
+                    cur_captures = []
+                    stack.clear()
+                    ip = 0
+                    len = cur_chunk.code.len()
+                } else {
+                    maybe_gc(mut env, stack, cur_locals, cur_captures, parent_roots)
+                    let res = eval_builtin(mut env.heap, name, args, Span {})?
+                    stack.push(res)
+                }
             }
             .CallValue { arity } => {
                 if stack.len() < arity + 1 {
@@ -204,10 +233,44 @@ fn vm_run_depth(
                 if args.len() != fn_arity {
                     fail EvalError { msg: "closure expects $fn_arity argument(s), got ${args.len()}" }
                 }
-                let child_roots = gather_roots(env, stack, locals, captures, parent_roots)
+                let child_roots = gather_roots(env, stack, cur_locals, cur_captures, parent_roots)
                 child_roots.push(callee)
                 let res = vm_run_depth(mut env, fn_chunk, args, fn_caps, child_roots, depth + 1)?
                 stack.push(res)
+            }
+            .TailCallValue { arity } => {
+                if stack.len() < arity + 1 {
+                    fail EvalError { msg: "vm stack underflow in closure call" }
+                }
+                let base = stack.len() - arity
+                let args: Vec<Value> = []
+                for i in base..stack.len() {
+                    args.push(stack[i])
+                }
+                for _i in 0..arity {
+                    let _ = pop_val(mut stack)?
+                }
+                let callee = pop_val(mut stack)?
+                let .Obj { id } = callee else {
+                    fail EvalError { msg: "cannot call non-function value" }
+                }
+                let .Some(obj) = env.heap.get_view(id) else {
+                    fail EvalError { msg: "dangling closure reference" }
+                }
+                let (fn_arity, fn_chunk, fn_caps) = match obj {
+                    .Closure { arity: a, chunk: c, captures: caps, .. } => (a, c.clone(), caps.clone())
+                    _ => fail EvalError { msg: "cannot call non-function value" }
+                }
+                if args.len() != fn_arity {
+                    fail EvalError { msg: "closure expects $fn_arity argument(s), got ${args.len()}" }
+                }
+                // Reuse the current VM frame in-place for tail closure calls!
+                cur_chunk = fn_chunk
+                cur_locals = args
+                cur_captures = fn_caps
+                stack.clear()
+                ip = 0
+                len = cur_chunk.code.len()
             }
             .Return => {
                 return pop_val(mut stack)?

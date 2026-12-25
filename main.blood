@@ -600,6 +600,32 @@ test "heap-allocated strings, lists, closures, and mark-and-sweep GC" {
     assert env.heap.free_list.len() == env.heap.slots.len()
 }
 
+test "tail-call optimization runs deep recursion in O(1) stack" {
+    let env = Env {}
+
+    // 10,000 deep tail recursion — far beyond MAX_CALL_DEPTH (256)!
+    let _ = eval_expr(mut env, "defn sum (n acc) if <= n 0 acc sum - n 1 + acc n")?
+    match eval_line(mut env, ":ir sum") {
+        Step.Output { text } => assert text.contains("TAIL_CALL sum/2\n")
+        _ => assert false
+    }
+    assert eval_expr(mut env, "sum 10000 0")? == Value.Num { value: 50005000.0 }
+
+    // Tail-recursive list countdown that triggers automatic GC mid-loop!
+    let _ = eval_expr(mut env, "defn countdown (n acc) if <= n 0 acc countdown - n 1 cons n acc")?
+    let _ = eval_expr(mut env, "let big countdown 300 []")?
+    assert eval_expr(mut env, "len big")? == Value.Num { value: 300.0 }
+    assert eval_expr(mut env, "head big")? == Value.Num { value: 1.0 }
+    assert env.heap.gc_runs > 0
+
+    // Non-tail infinite recursion still hits the recursion depth guard.
+    let _ = eval_expr(mut env, "defn bad n + 1 bad n")?
+    match eval_line(mut env, "bad 0") {
+        Step.Output { text } => assert text.contains("recursion depth limit")
+        _ => assert false
+    }
+}
+
 test "repl session with :type, :ir, and recursion" {
     provide { std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.feed_text(":type < 2 3\ndefn fib n if <= n 1 n + fib - n 1 fib - n 2\nfib 10\n:ir fib\n:quit\n")
