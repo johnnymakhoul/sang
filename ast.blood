@@ -1,7 +1,74 @@
 namespace repl
 
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u64 = 0
+    pub end: u64 = 0
+}
+
 pub struct EvalError {
     pub msg: str
+    pub span: Option<Span> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum Type {
+    Num
+    Bool
+}
+
+pub fn Type.name(t: Type) -> str {
+    match t {
+        .Num => "Num"
+        .Bool => "Bool"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Value {
+    Num { value: f64 }
+    Bool { value: bool }
+}
+
+pub fn Value.ty(v: Value) -> Type {
+    match v {
+        .Num { .. } => .Num
+        .Bool { .. } => .Bool
+    }
+}
+
+pub fn format_num(v: f64) -> str {
+    if std.f64.is_finite(v) && v == std.f64.trunc(v) && std.f64.abs(v) < 9007199254740992.0 {
+        let i = v.to_i64()
+        "$i"
+    } else {
+        "$v"
+    }
+}
+
+pub fn Value.format(v: Value) -> str {
+    match v {
+        .Num { value } => format_num(value)
+        .Bool { value } => if value { "true" } else { "false" }
+    }
+}
+
+pub fn format_error(src: str, err: EvalError) -> str {
+    if err.span is .Some(sp) {
+        let out = "  $src\n  "
+        let start = if sp.start <= src.len() { sp.start } else { src.len() }
+        let end = if sp.end > start && sp.end <= src.len() { sp.end } else { start + 1 }
+        for _i in 0..start {
+            out.push(" ")
+        }
+        for _i in start..end {
+            out.push("^")
+        }
+        out.push(" error: ${err.msg}\n")
+        out
+    } else {
+        "error: ${err.msg}\n"
+    }
 }
 
 @derive(Copy, Eq, Show)
@@ -28,18 +95,33 @@ pub enum UnaryOp {
 
 @derive(Eq)
 pub enum Expr {
-    Num { value: f64 }
-    Var { name: str }
-    Unary { op: UnaryOp, arg: Expr }
-    Binary { op: BinOp, left: Expr, right: Expr }
-    If { cond: Expr, then_br: Expr, else_br: Expr }
-    Call { name: str, args: Vec<Expr> }
+    Num { value: f64, span: Span }
+    Bool { value: bool, span: Span }
+    Var { name: str, span: Span }
+    Unary { op: UnaryOp, arg: Expr, span: Span }
+    Binary { op: BinOp, left: Expr, right: Expr, span: Span }
+    If { cond: Expr, then_br: Expr, else_br: Expr, span: Span }
+    Call { name: str, args: Vec<Expr>, span: Span }
+}
+
+pub fn Expr.span(expr: Expr) -> Span {
+    match expr {
+        .Num { span, .. } => span
+        .Bool { span, .. } => span
+        .Var { span, .. } => span
+        .Unary { span, .. } => span
+        .Binary { span, .. } => span
+        .If { span, .. } => span
+        .Call { span, .. } => span
+    }
 }
 
 @derive(Eq)
 pub struct FnDef {
     pub name: str
+    pub name_span: Span
     pub params: Vec<str>
+    pub param_spans: Vec<Span>
     pub body: Expr
 }
 
@@ -48,15 +130,6 @@ pub enum Stmt {
     Eval { expr: Expr }
     Assign { name: str, expr: Expr }
     DefFn { def: FnDef }
-}
-
-pub fn format_num(v: f64) -> str {
-    if std.f64.is_finite(v) && v == std.f64.trunc(v) && std.f64.abs(v) < 9007199254740992.0 {
-        let i = v.to_i64()
-        "$i"
-    } else {
-        "$v"
-    }
 }
 
 pub fn BinOp.symbol(op: BinOp) -> str {
@@ -85,12 +158,13 @@ pub fn UnaryOp.symbol(op: UnaryOp) -> str {
 
 pub fn Expr.format(expr: Expr) -> str {
     match expr {
-        .Num { value } => format_num(value)
-        .Var { name } => name.clone()
-        .Unary { op, arg } => "(${op.symbol()} ${arg.format()})"
-        .Binary { op, left, right } => "(${op.symbol()} ${left.format()} ${right.format()})"
-        .If { cond, then_br, else_br } => "(if ${cond.format()} ${then_br.format()} ${else_br.format()})"
-        .Call { name, args } => {
+        .Num { value, .. } => format_num(value)
+        .Bool { value, .. } => if value { "true" } else { "false" }
+        .Var { name, .. } => name.clone()
+        .Unary { op, arg, .. } => "(${op.symbol()} ${arg.format()})"
+        .Binary { op, left, right, .. } => "(${op.symbol()} ${left.format()} ${right.format()})"
+        .If { cond, then_br, else_br, .. } => "(if ${cond.format()} ${then_br.format()} ${else_br.format()})"
+        .Call { name, args, .. } => {
             let out = "($name"
             for i in 0..args.len() {
                 out.push(" ")

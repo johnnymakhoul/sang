@@ -1,0 +1,178 @@
+namespace repl
+
+@derive(Eq)
+pub struct FnSig {
+    pub params: Vec<Type>
+    pub ret: Type
+}
+
+pub struct SymTable {
+    pub vars: Map<str, Type> = Map.new()
+    pub fns: Map<str, FnSig> = Map.new()
+    pub ans_ty: Type = .Num
+}
+
+fn builtin_sig(name: str) -> Option<FnSig> {
+    if name == "abs" || name == "sqrt" || name == "sin" || name == "cos" || name == "tan" || name == "ln" || name == "log10" || name == "floor" || name == "ceil" || name == "round" {
+        .Some(FnSig { params: [.Num], ret: .Num })
+    } else if name == "pow" || name == "min" || name == "max" {
+        .Some(FnSig { params: [.Num, .Num], ret: .Num })
+    } else {
+        .None
+    }
+}
+
+fn lookup_var_type(syms: SymTable, locals: Map<str, Type>, name: str, span: Span) -> Type fails { EvalError } {
+    if locals.lookup(name) is .Some(t) {
+        return t
+    }
+    if syms.vars.lookup(name) is .Some(t) {
+        return t
+    }
+    if name == "ans" {
+        syms.ans_ty
+    } else if name == "pi" || name == "e" || name == "tau" {
+        .Num
+    } else {
+        fail EvalError { msg: "undefined variable '$name'", span: .Some(span) }
+    }
+}
+
+fn expect_type(actual: Type, expected: Type, span: Span, context: str) fails { EvalError } {
+    if actual != expected {
+        fail EvalError {
+            msg: "type mismatch in $context: expected ${expected.name()}, got ${actual.name()}"
+            span: .Some(span)
+        }
+    }
+}
+
+pub fn check_expr(syms: SymTable, locals: Map<str, Type>, expr: Expr) -> Type fails { EvalError } {
+    match expr {
+        .Num { .. } => .Num
+        .Bool { .. } => .Bool
+        .Var { name, span } => lookup_var_type(syms, locals, name, span)?
+        .Unary { op, arg, .. } => {
+            let arg_ty = check_expr(syms, locals, arg)?
+            match op {
+                .Neg => {
+                    expect_type(arg_ty, .Num, arg.span(), "'neg'")?
+                    .Num
+                }
+                .Not => {
+                    expect_type(arg_ty, .Bool, arg.span(), "'not'")?
+                    .Bool
+                }
+            }
+        }
+        .Binary { op, left, right, .. } => {
+            let lt = check_expr(syms, locals, left)?
+            let rt = check_expr(syms, locals, right)?
+            match op {
+                .Add | .Sub | .Mul | .Div | .Mod | .Pow => {
+                    expect_type(lt, .Num, left.span(), "'${op.symbol()}'")?
+                    expect_type(rt, .Num, right.span(), "'${op.symbol()}'")?
+                    .Num
+                }
+                .Lt | .Gt | .Le | .Ge => {
+                    expect_type(lt, .Num, left.span(), "'${op.symbol()}'")?
+                    expect_type(rt, .Num, right.span(), "'${op.symbol()}'")?
+                    .Bool
+                }
+                .Eq | .Ne => {
+                    if lt != rt {
+                        fail EvalError {
+                            msg: "cannot compare ${lt.name()} with ${rt.name()} using '${op.symbol()}'"
+                            span: .Some(right.span())
+                        }
+                    }
+                    .Bool
+                }
+            }
+        }
+        .If { cond, then_br, else_br, .. } => {
+            let ct = check_expr(syms, locals, cond)?
+            expect_type(ct, .Bool, cond.span(), "'if' condition")?
+            let tt = check_expr(syms, locals, then_br)?
+            let et = check_expr(syms, locals, else_br)?
+            if tt != et {
+                fail EvalError {
+                    msg: "'if' branches have different types: ${tt.name()} vs ${et.name()}"
+                    span: .Some(else_br.span())
+                }
+            }
+            tt
+        }
+        .Call { name, args, span } => {
+            let sig = if syms.fns.get_cloned(name) is .Some(s) {
+                s
+            } else if builtin_sig(name) is .Some(s) {
+                s
+            } else {
+                fail EvalError { msg: "undefined function '$name'", span: .Some(span) }
+            }
+            if args.len() != sig.params.len() {
+                fail EvalError {
+                    msg: "'$name' expects ${sig.params.len()} argument(s), got ${args.len()}"
+                    span: .Some(span)
+                }
+            }
+            for i in 0..args.len() {
+                let at = check_expr(syms, locals, args[i])?
+                expect_type(at, sig.params[i], args[i].span(), "argument ${i + 1} of '$name'")?
+            }
+            sig.ret
+        }
+    }
+}
+
+pub enum CheckedStmt {
+    Value { ty: Type }
+    Fn { sig: FnSig }
+}
+
+pub fn check_stmt(syms: SymTable, stmt: Stmt) -> CheckedStmt fails { EvalError } {
+    match stmt {
+        .Eval { expr } => {
+            let ty = check_expr(syms, Map.new(), expr)?
+            CheckedStmt.Value { ty }
+        }
+        .Assign { expr, .. } => {
+            let ty = check_expr(syms, Map.new(), expr)?
+            CheckedStmt.Value { ty }
+        }
+        .DefFn { def } => {
+            let locals: Map<str, Type> = Map.new()
+            let param_types: Vec<Type> = []
+            for i in 0..def.params.len() {
+                let p = def.params[i]
+                if locals.contains(p) {
+                    fail EvalError {
+                        msg: "duplicate parameter '$p'"
+                        span: .Some(def.param_spans[i])
+                    }
+                }
+                locals.insert(p.clone(), .Num)
+                param_types.push(.Num)
+            }
+
+            // Tentatively assume Num return type for recursive self-calls;
+            // if the body evaluates to Bool, re-verify with Bool return type.
+            let fn_syms = SymTable {
+                vars: syms.vars.clone()
+                fns: syms.fns.clone()
+                ans_ty: syms.ans_ty
+            }
+            fn_syms.fns.insert(def.name.clone(), FnSig { params: param_types.clone(), ret: .Num })
+
+            let ret_ty = check_expr(fn_syms, locals, def.body)?
+            if ret_ty == .Bool {
+                fn_syms.fns.insert(def.name.clone(), FnSig { params: param_types.clone(), ret: .Bool })
+                let verified = check_expr(fn_syms, locals, def.body)?
+                expect_type(verified, .Bool, def.body.span(), "return value of '${def.name}'")?
+            }
+
+            CheckedStmt.Fn { sig: FnSig { params: param_types, ret: ret_ty } }
+        }
+    }
+}

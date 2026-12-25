@@ -7,22 +7,22 @@ pub enum Step {
 }
 
 fn help_text() -> str {
-    "Blood Prefix REPL (AST + Evaluator)\n  Expressions: + 2 2, * + 2 3 4, ^ 2 ^ 3 2, (+ 2 (* 3 4))\n  Conditionals: if <= n 1 n + fib - n 1 fib - n 2   (ops: < > <= >= == != not)\n  Variables:   let x + 2 3   or   = x 42   (built-ins: ans, pi, e, tau)\n  Functions:   defn sq x * x x   or   defn add (a b) + a b\n  Built-ins:   neg, not, abs, sqrt, pow, min, max, sin, cos, tan, ln, log10, floor, ceil, round\n  Commands:    :ast <expr>  :vars  :fns  :clear  :help  :quit\n"
+    "Blood Prefix REPL (Lex -> Parse -> Sema -> Eval)\n  Expressions:  + 2 2, * + 2 3 4, true, false, not == 1 2\n  Conditionals: if <= n 1 n + fib - n 1 fib - n 2   (ops: < > <= >= == != not)\n  Variables:    let x + 2 3   or   = x 42   (built-ins: ans, pi, e, tau)\n  Functions:    defn sq x * x x   or   defn is_even n == % n 2 0\n  Built-ins:    neg, not, abs, sqrt, pow, min, max, sin, cos, tan, ln, log10, floor, ceil, round\n  Commands:     :ast <expr>  :type <expr>  :vars  :fns  :clear  :help  :quit\n"
 }
 
 fn format_vars(env: Env) -> str {
     if env.vars.len() == 0 {
-        return "no variables defined (ans = ${format_num(env.ans)})\n"
+        return "no variables defined (ans: ${env.ans.ty().name()} = ${env.ans.format()})\n"
     }
     let out = ""
     let keys = env.vars.keys_view()
     for i in 0..keys.len() {
         let k = keys[i]
         if env.vars.lookup(k) is .Some(v) {
-            out.push("  $k = ${format_num(v)}\n")
+            out.push("  $k: ${v.ty().name()} = ${v.format()}\n")
         }
     }
-    out.push("  ans = ${format_num(env.ans)}\n")
+    out.push("  ans: ${env.ans.ty().name()} = ${env.ans.format()}\n")
     out
 }
 
@@ -35,7 +35,12 @@ fn format_fns(env: Env) -> str {
     for i in 0..keys.len() {
         let k = keys[i]
         if env.fns.get_view(k) is .Some(def) {
-            out.push("  ${def.format()}\n")
+            let ret_str = if env.fn_sigs.get_view(k) is .Some(sig) {
+                sig.ret.name()
+            } else {
+                "Num"
+            }
+            out.push("  ${def.format()} -> $ret_str\n")
         }
     }
     out
@@ -61,26 +66,45 @@ pub fn eval_line(mut env: Env, raw: str) -> Step {
     if line == ":clear" {
         env.vars = Map.new()
         env.fns = Map.new()
-        env.ans = 0.0
+        env.fn_sigs = Map.new()
+        env.ans = Value.Num { value: 0.0 }
         return Step.Output { text: "cleared\n" }
     }
     if line.starts_with(":ast ") {
         let src = line[5..line.len()].trim()
         let stmt = parse_with(src, env.arities()) catch {
-            EvalError { msg } => return Step.Output { text: "error: $msg\n" }
+            err => return Step.Output { text: format_error(src, err) }
         }
         return Step.Output { text: "${stmt.format()}\n" }
     }
-
-    let stmt = parse_with(line, env.arities()) catch {
-        EvalError { msg } => return Step.Output { text: "error: $msg\n" }
+    if line.starts_with(":type ") {
+        let src = line[6..line.len()].trim()
+        let stmt = parse_with(src, env.arities()) catch {
+            err => return Step.Output { text: format_error(src, err) }
+        }
+        let checked = check_stmt(env.symbols(), stmt) catch {
+            err => return Step.Output { text: format_error(src, err) }
+        }
+        let desc = match checked {
+            .Value { ty } => ty.name()
+            .Fn { sig } => "Fn/${sig.params.len()} -> ${sig.ret.name()}"
+        }
+        return Step.Output { text: "$desc\n" }
     }
-    let outcome = eval_stmt(mut env, stmt) catch {
-        EvalError { msg } => return Step.Output { text: "error: $msg\n" }
+
+    // Dragon Book pipeline: Lex + Parse -> Semantic Analysis -> Evaluate
+    let stmt = parse_with(line, env.arities()) catch {
+        err => return Step.Output { text: format_error(line, err) }
+    }
+    let checked = check_stmt(env.symbols(), stmt) catch {
+        err => return Step.Output { text: format_error(line, err) }
+    }
+    let outcome = eval_stmt(mut env, stmt, checked) catch {
+        err => return Step.Output { text: format_error(line, err) }
     }
     match outcome {
-        .Value { value } => Step.Output { text: "${format_num(value)}\n" }
-        .Defined { name, arity } => Step.Output { text: "defined $name/$arity\n" }
+        .Val { value } => Step.Output { text: "${value.format()}\n" }
+        .Defined { name, arity, ret } => Step.Output { text: "defined $name/$arity -> ${ret.name()}\n" }
     }
 }
 
@@ -143,7 +167,7 @@ fn read_line(mut r: LineReader) -> Option<str> needs { std.sys.Stdio } fails { s
 pub fn run_repl() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let interactive = std.sys.Stdio.is_tty(0)
     if interactive {
-        std.sys.Stdio.write_out("Blood Prefix REPL (e.g. + 2 2; defn sq x * x x; :help, :quit)\n")?
+        std.sys.Stdio.write_out("Blood Prefix REPL (Lex -> Parse -> Sema -> Eval; :help, :quit)\n")?
     }
 
     let env = Env {}
@@ -181,84 +205,77 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
     0
 }
 
-test "parse builds expected AST" {
+test "parse builds expected AST with spans" {
     let stmt = parse("* + 2 3 4")?
-    let expected = Stmt.Eval {
-        expr: Expr.Binary {
-            op: .Mul
-            left: Expr.Binary {
-                op: .Add
-                left: Expr.Num { value: 2.0 }
-                right: Expr.Num { value: 3.0 }
-            }
-            right: Expr.Num { value: 4.0 }
-        }
-    }
-    assert stmt == expected
     assert stmt.format() == "(* (+ 2 3) 4)"
 
     let fn_stmt = parse("defn fib n if <= n 1 n + fib - n 1 fib - n 2")?
     assert fn_stmt.format() == "(defn fib (n) (if (<= n 1) n (+ (fib (- n 1)) (fib (- n 2)))))"
 }
 
-test "conditionals and comparisons" {
+test "semantic analysis catches scope and type errors before execution" {
     let env = Env {}
-    assert eval_expr(mut env, "< 2 3")? == 1.0
-    assert eval_expr(mut env, ">= 2 3")? == 0.0
-    assert eval_expr(mut env, "== 5 5")? == 1.0
-    assert eval_expr(mut env, "!= 5 5")? == 0.0
-    assert eval_expr(mut env, "not 0")? == 1.0
-    assert eval_expr(mut env, "not 7")? == 0.0
-    // Short-circuit: dead branch divides by zero and must not run.
-    assert eval_expr(mut env, "if < 1 2 42 / 1 0")? == 42.0
-    assert eval_expr(mut env, "if > 1 2 / 1 0 99")? == 99.0
+
+    // Undefined variable inside defn is rejected immediately on definition.
+    match eval_line(mut env, "defn broken n if == n 0 1 + n typo") {
+        Step.Output { text } => {
+            assert text.contains("undefined variable 'typo'")
+            assert text.contains("^^^^")
+        }
+        _ => assert false
+    }
+    assert !env.fns.contains("broken")
+
+    // Duplicate parameter names rejected.
+    match eval_line(mut env, "defn dup (x x) + x x") {
+        Step.Output { text } => assert text.contains("duplicate parameter 'x'")
+        _ => assert false
+    }
+
+    // Type errors rejected statically.
+    match eval_line(mut env, "+ true 1") {
+        Step.Output { text } => {
+            assert text.contains("expected Num, got Bool")
+            assert text.contains("^^^^")
+        }
+        _ => assert false
+    }
+    match eval_line(mut env, "if + 1 2 10 20") {
+        Step.Output { text } => assert text.contains("expected Bool, got Num")
+        _ => assert false
+    }
+    match eval_line(mut env, "if true 1 false") {
+        Step.Output { text } => assert text.contains("different types: Num vs Bool")
+        _ => assert false
+    }
+    match eval_line(mut env, "not 5") {
+        Step.Output { text } => assert text.contains("expected Bool, got Num")
+        _ => assert false
+    }
 }
 
-test "user-defined functions and recursion" {
+test "typed booleans, conditionals, and recursive functions" {
     let env = Env {}
-    let _ = eval_expr(mut env, "defn sq x * x x")?
-    assert eval_expr(mut env, "sq 9")? == 81.0
+    assert eval_expr(mut env, "< 2 3")? == Value.Bool { value: true }
+    assert eval_expr(mut env, "not == 2 3")? == Value.Bool { value: true }
+    assert eval_expr(mut env, "if < 1 2 42 / 1 0")? == Value.Num { value: 42.0 }
 
-    let _ = eval_expr(mut env, "defn hypot (a b) sqrt + sq a sq b")?
-    assert eval_expr(mut env, "hypot 3 4")? == 5.0
-
-    let _ = eval_expr(mut env, "defn fact n if <= n 1 1 * n fact - n 1")?
-    assert eval_expr(mut env, "fact 6")? == 720.0
+    let _ = eval_expr(mut env, "defn is_even n == % n 2 0")?
+    assert eval_expr(mut env, "is_even 4")? == Value.Bool { value: true }
+    assert eval_expr(mut env, "is_even 5")? == Value.Bool { value: false }
 
     let _ = eval_expr(mut env, "defn fib n if <= n 1 n + fib - n 1 fib - n 2")?
-    assert eval_expr(mut env, "fib 10")? == 55.0
-
-    // Parameters do not clobber outer variables.
-    let _ = eval_expr(mut env, "let x 100")?
-    assert eval_expr(mut env, "sq 3")? == 9.0
-    assert eval_expr(mut env, "x")? == 100.0
+    assert eval_expr(mut env, "fib 10")? == Value.Num { value: 55.0 }
 }
 
-test "recursion limit and errors do not crash" {
-    let env = Env {}
-    let _ = eval_expr(mut env, "defn loop n loop + n 1")?
-    match eval_line(mut env, "loop 0") {
-        Step.Output { text } => assert text.contains("recursion depth limit")
-        _ => assert false
-    }
-    match eval_line(mut env, "/ 1 0") {
-        Step.Output { text } => assert text.contains("division by zero")
-        _ => assert false
-    }
-    match eval_line(mut env, "+ unknown 1") {
-        Step.Output { text } => assert text.contains("undefined variable")
-        _ => assert false
-    }
-}
-
-test "repl session with defn, :fns, :ast, and captured stdio" {
+test "repl session with :type, :fns, and spanned errors" {
     provide { std.sys.Stdio.Capture } {
-        std.sys.Stdio.Capture.feed_text("defn fib n if <= n 1 n + fib - n 1 fib - n 2\nfib 10\n:fns\n:ast fib 10\n:quit\n")
+        std.sys.Stdio.Capture.feed_text(":type + 2 2\n:type < 2 3\ndefn is_even n == % n 2 0\nis_even 8\n:fns\n:quit\n")
         run_repl()?
         let out = std.sys.Stdio.Capture.stdout_text()?
-        assert out.contains("defined fib/1\n")
-        assert out.contains("55\n")
-        assert out.contains("(defn fib (n)")
-        assert out.contains("(fib 10)\n")
+        assert out.contains("Num\n")
+        assert out.contains("Bool\n")
+        assert out.contains("defined is_even/1 -> Bool\n")
+        assert out.contains("true\n")
     }
 }

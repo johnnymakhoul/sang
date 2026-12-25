@@ -3,9 +3,10 @@ namespace repl
 const MAX_CALL_DEPTH: u64 = 256
 
 pub struct Env {
-    pub vars: Map<str, f64> = Map.new()
+    pub vars: Map<str, Value> = Map.new()
     pub fns: Map<str, FnDef> = Map.new()
-    pub ans: f64 = 0.0
+    pub fn_sigs: Map<str, FnSig> = Map.new()
+    pub ans: Value = Value.Num { value: 0.0 }
 }
 
 pub fn Env.arities(env: Env) -> Map<str, u64> {
@@ -20,131 +21,156 @@ pub fn Env.arities(env: Env) -> Map<str, u64> {
     out
 }
 
-fn lookup_var(env: Env, name: str) -> f64 fails { EvalError } {
+pub fn Env.symbols(env: Env) -> SymTable {
+    let var_tys: Map<str, Type> = Map.new()
+    let keys = env.vars.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if env.vars.lookup(k) is .Some(v) {
+            var_tys.insert(k.clone(), v.ty())
+        }
+    }
+    SymTable {
+        vars: var_tys
+        fns: env.fn_sigs.clone()
+        ans_ty: env.ans.ty()
+    }
+}
+
+fn lookup_var(env: Env, name: str, span: Span) -> Value fails { EvalError } {
     if env.vars.lookup(name) is .Some(v) {
         return v
     }
     if name == "ans" {
         env.ans
     } else if name == "pi" {
-        std.f64.PI
+        Value.Num { value: std.f64.PI }
     } else if name == "e" {
-        std.f64.E
+        Value.Num { value: std.f64.E }
     } else if name == "tau" {
-        std.f64.TAU
+        Value.Num { value: std.f64.TAU }
     } else {
-        fail EvalError { msg: "undefined variable: $name" }
+        fail EvalError { msg: "undefined variable '$name'", span: .Some(span) }
     }
 }
 
-fn eval_builtin(name: str, args: Vec<f64>) -> f64 fails { EvalError } {
+fn expect_num(v: Value, span: Span) -> f64 fails { EvalError } {
+    match v {
+        .Num { value } => value
+        .Bool { .. } => fail EvalError { msg: "expected Num, got Bool", span: .Some(span) }
+    }
+}
+
+fn expect_bool(v: Value, span: Span) -> bool fails { EvalError } {
+    match v {
+        .Bool { value } => value
+        .Num { .. } => fail EvalError { msg: "expected Bool, got Num", span: .Some(span) }
+    }
+}
+
+fn eval_builtin(name: str, args: Vec<Value>, span: Span) -> Value fails { EvalError } {
     if name == "abs" {
-        if args.len() != 1 { fail EvalError { msg: "abs expects 1 argument" } }
-        std.f64.abs(args[0])
+        let x = expect_num(args[0], span)?
+        Value.Num { value: std.f64.abs(x) }
     } else if name == "sqrt" {
-        if args.len() != 1 { fail EvalError { msg: "sqrt expects 1 argument" } }
-        if args[0] < 0.0 { fail EvalError { msg: "sqrt of negative number" } }
-        std.f64.sqrt(args[0])
+        let x = expect_num(args[0], span)?
+        if x < 0.0 { fail EvalError { msg: "sqrt of negative number", span: .Some(span) } }
+        Value.Num { value: std.f64.sqrt(x) }
     } else if name == "sin" {
-        if args.len() != 1 { fail EvalError { msg: "sin expects 1 argument" } }
-        std.f64.sin(args[0])
+        Value.Num { value: std.f64.sin(expect_num(args[0], span)?) }
     } else if name == "cos" {
-        if args.len() != 1 { fail EvalError { msg: "cos expects 1 argument" } }
-        std.f64.cos(args[0])
+        Value.Num { value: std.f64.cos(expect_num(args[0], span)?) }
     } else if name == "tan" {
-        if args.len() != 1 { fail EvalError { msg: "tan expects 1 argument" } }
-        std.f64.tan(args[0])
+        Value.Num { value: std.f64.tan(expect_num(args[0], span)?) }
     } else if name == "ln" {
-        if args.len() != 1 { fail EvalError { msg: "ln expects 1 argument" } }
-        if args[0] <= 0.0 { fail EvalError { msg: "ln of non-positive number" } }
-        std.f64.ln(args[0])
+        let x = expect_num(args[0], span)?
+        if x <= 0.0 { fail EvalError { msg: "ln of non-positive number", span: .Some(span) } }
+        Value.Num { value: std.f64.ln(x) }
     } else if name == "log10" {
-        if args.len() != 1 { fail EvalError { msg: "log10 expects 1 argument" } }
-        if args[0] <= 0.0 { fail EvalError { msg: "log10 of non-positive number" } }
-        std.f64.log10(args[0])
+        let x = expect_num(args[0], span)?
+        if x <= 0.0 { fail EvalError { msg: "log10 of non-positive number", span: .Some(span) } }
+        Value.Num { value: std.f64.log10(x) }
     } else if name == "floor" {
-        if args.len() != 1 { fail EvalError { msg: "floor expects 1 argument" } }
-        std.f64.floor(args[0])
+        Value.Num { value: std.f64.floor(expect_num(args[0], span)?) }
     } else if name == "ceil" {
-        if args.len() != 1 { fail EvalError { msg: "ceil expects 1 argument" } }
-        std.f64.ceil(args[0])
+        Value.Num { value: std.f64.ceil(expect_num(args[0], span)?) }
     } else if name == "round" {
-        if args.len() != 1 { fail EvalError { msg: "round expects 1 argument" } }
-        std.f64.round(args[0])
+        Value.Num { value: std.f64.round(expect_num(args[0], span)?) }
     } else if name == "pow" {
-        if args.len() != 2 { fail EvalError { msg: "pow expects 2 arguments" } }
-        std.f64.pow(args[0], args[1])
+        let a = expect_num(args[0], span)?
+        let b = expect_num(args[1], span)?
+        Value.Num { value: std.f64.pow(a, b) }
     } else if name == "min" {
-        if args.len() != 2 { fail EvalError { msg: "min expects 2 arguments" } }
-        std.f64.min(args[0], args[1])
+        let a = expect_num(args[0], span)?
+        let b = expect_num(args[1], span)?
+        Value.Num { value: std.f64.min(a, b) }
     } else if name == "max" {
-        if args.len() != 2 { fail EvalError { msg: "max expects 2 arguments" } }
-        std.f64.max(args[0], args[1])
+        let a = expect_num(args[0], span)?
+        let b = expect_num(args[1], span)?
+        Value.Num { value: std.f64.max(a, b) }
     } else {
-        fail EvalError { msg: "unknown function: $name" }
+        fail EvalError { msg: "unknown function '$name'", span: .Some(span) }
     }
 }
 
-fn bool_to_f64(b: bool) -> f64 {
-    if b { 1.0 } else { 0.0 }
-}
-
-fn eval_ast_depth(env: Env, expr: Expr, depth: u64) -> f64 fails { EvalError } {
+fn eval_ast_depth(env: Env, expr: Expr, depth: u64) -> Value fails { EvalError } {
     if depth > MAX_CALL_DEPTH {
-        fail EvalError { msg: "recursion depth limit exceeded" }
+        fail EvalError { msg: "recursion depth limit exceeded", span: .Some(expr.span()) }
     }
 
     match expr {
-        .Num { value } => value
-        .Var { name } => lookup_var(env, name)?
-        .Unary { op, arg } => {
+        .Num { value, .. } => Value.Num { value }
+        .Bool { value, .. } => Value.Bool { value }
+        .Var { name, span } => lookup_var(env, name, span)?
+        .Unary { op, arg, .. } => {
             let v = eval_ast_depth(env, arg, depth)?
             match op {
-                .Neg => 0.0 - v
-                .Not => bool_to_f64(v == 0.0)
+                .Neg => Value.Num { value: 0.0 - expect_num(v, arg.span())? }
+                .Not => Value.Bool { value: !expect_bool(v, arg.span())? }
             }
         }
-        .Binary { op, left, right } => {
-            let a = eval_ast_depth(env, left, depth)?
-            let b = eval_ast_depth(env, right, depth)?
+        .Binary { op, left, right, .. } => {
+            let lv = eval_ast_depth(env, left, depth)?
+            let rv = eval_ast_depth(env, right, depth)?
             match op {
-                .Add => a + b
-                .Sub => a - b
-                .Mul => a * b
+                .Add => Value.Num { value: expect_num(lv, left.span())? + expect_num(rv, right.span())? }
+                .Sub => Value.Num { value: expect_num(lv, left.span())? - expect_num(rv, right.span())? }
+                .Mul => Value.Num { value: expect_num(lv, left.span())? * expect_num(rv, right.span())? }
                 .Div => {
-                    if b == 0.0 { fail EvalError { msg: "division by zero" } }
-                    a / b
+                    let a = expect_num(lv, left.span())?
+                    let b = expect_num(rv, right.span())?
+                    if b == 0.0 { fail EvalError { msg: "division by zero", span: .Some(right.span()) } }
+                    Value.Num { value: a / b }
                 }
                 .Mod => {
-                    if b == 0.0 { fail EvalError { msg: "modulo by zero" } }
-                    a % b
+                    let a = expect_num(lv, left.span())?
+                    let b = expect_num(rv, right.span())?
+                    if b == 0.0 { fail EvalError { msg: "modulo by zero", span: .Some(right.span()) } }
+                    Value.Num { value: a % b }
                 }
-                .Pow => std.f64.pow(a, b)
-                .Lt => bool_to_f64(a < b)
-                .Gt => bool_to_f64(a > b)
-                .Le => bool_to_f64(a <= b)
-                .Ge => bool_to_f64(a >= b)
-                .Eq => bool_to_f64(a == b)
-                .Ne => bool_to_f64(a != b)
+                .Pow => Value.Num { value: std.f64.pow(expect_num(lv, left.span())?, expect_num(rv, right.span())?) }
+                .Lt => Value.Bool { value: expect_num(lv, left.span())? < expect_num(rv, right.span())? }
+                .Gt => Value.Bool { value: expect_num(lv, left.span())? > expect_num(rv, right.span())? }
+                .Le => Value.Bool { value: expect_num(lv, left.span())? <= expect_num(rv, right.span())? }
+                .Ge => Value.Bool { value: expect_num(lv, left.span())? >= expect_num(rv, right.span())? }
+                .Eq => Value.Bool { value: lv == rv }
+                .Ne => Value.Bool { value: lv != rv }
             }
         }
-        .If { cond, then_br, else_br } => {
-            let c = eval_ast_depth(env, cond, depth)?
-            if c != 0.0 {
+        .If { cond, then_br, else_br, .. } => {
+            let c = expect_bool(eval_ast_depth(env, cond, depth)?, cond.span())?
+            if c {
                 eval_ast_depth(env, then_br, depth)?
             } else {
                 eval_ast_depth(env, else_br, depth)?
             }
         }
-        .Call { name, args } => {
-            let vals: Vec<f64> = []
+        .Call { name, args, span } => {
+            let vals: Vec<Value> = []
             for i in 0..args.len() {
                 vals.push(eval_ast_depth(env, args[i], depth)?)
             }
             if env.fns.get_view(name) is .Some(def) {
-                if vals.len() != def.params.len() {
-                    fail EvalError { msg: "$name expects ${def.params.len()} arguments" }
-                }
                 let call_vars = env.vars.clone()
                 for i in 0..def.params.len() {
                     call_vars.insert(def.params[i].clone(), vals[i])
@@ -152,51 +178,59 @@ fn eval_ast_depth(env: Env, expr: Expr, depth: u64) -> f64 fails { EvalError } {
                 let call_env = Env {
                     vars: call_vars
                     fns: env.fns.clone()
+                    fn_sigs: env.fn_sigs.clone()
                     ans: env.ans
                 }
                 eval_ast_depth(call_env, def.body, depth + 1)?
             } else {
-                eval_builtin(name, vals)?
+                eval_builtin(name, vals, span)?
             }
         }
     }
 }
 
-pub fn eval_ast(env: Env, expr: Expr) -> f64 fails { EvalError } {
+pub fn eval_ast(env: Env, expr: Expr) -> Value fails { EvalError } {
     eval_ast_depth(env, expr, 0)?
 }
 
 pub enum EvalOutcome {
-    Value { value: f64 }
-    Defined { name: str, arity: u64 }
+    Val { value: Value }
+    Defined { name: str, arity: u64, ret: Type }
 }
 
-pub fn eval_stmt(mut env: Env, stmt: Stmt) -> EvalOutcome fails { EvalError } {
+pub fn eval_stmt(mut env: Env, stmt: Stmt, checked: CheckedStmt) -> EvalOutcome fails { EvalError } {
     match stmt {
         .Eval { expr } => {
             let val = eval_ast(env, expr)?
             env.ans = val
-            EvalOutcome.Value { value: val }
+            EvalOutcome.Val { value: val }
         }
         .Assign { name, expr } => {
             let val = eval_ast(env, expr)?
             env.vars.insert(name.clone(), val)
             env.ans = val
-            EvalOutcome.Value { value: val }
+            EvalOutcome.Val { value: val }
         }
         .DefFn { def } => {
             let name = def.name.clone()
             let arity = def.params.len()
+            let sig = match checked {
+                .Fn { sig } => sig.clone()
+                .Value { ty } => FnSig { params: [], ret: ty }
+            }
+            let ret = sig.ret
             env.fns.insert(name.clone(), def.clone())
-            EvalOutcome.Defined { name, arity }
+            env.fn_sigs.insert(name.clone(), sig)
+            EvalOutcome.Defined { name, arity, ret }
         }
     }
 }
 
-priv fn eval_expr(mut env: Env, line: str) -> f64 fails { EvalError } {
+priv fn eval_expr(mut env: Env, line: str) -> Value fails { EvalError } {
     let stmt = parse_with(line, env.arities())?
-    match eval_stmt(mut env, stmt)? {
-        .Value { value } => value
-        .Defined { .. } => 0.0
+    let checked = check_stmt(env.symbols(), stmt)?
+    match eval_stmt(mut env, stmt, checked)? {
+        .Val { value } => value
+        .Defined { .. } => Value.Num { value: 0.0 }
     }
 }
