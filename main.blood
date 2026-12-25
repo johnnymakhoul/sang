@@ -7,7 +7,7 @@ pub enum Step {
 }
 
 fn help_text() -> str {
-    "Sang — prefix language interpreter (Lex -> Parse -> Sema -> Opt -> IR -> VM)\n  Expressions:  + 2 2, * + 2 3 4, true, false, not == 1 2\n  Conditionals: if <= n 1 n + fib - n 1 fib - n 2   (ops: < > <= >= == != not)\n  Variables:    let x + 2 3   or   = x 42   (built-ins: ans, pi, e, tau)\n  Functions:    defn sq x * x x   or   defn is_even n == % n 2 0\n  Built-ins:    neg, not, abs, sqrt, pow, min, max, sin, cos, tan, ln, log10, floor, ceil, round\n  Commands:     :ast <expr>  :type <expr>  :opt <expr>  :ir <expr|fn>  :vars  :fns  :clear  :help  :quit\n"
+    "Sang — prefix language compiler & VM (Lex -> Parse -> Sema -> Opt -> IR -> VM / C)\n  Expressions:  + 2 2, * + 2 3 4, true, false, not == 1 2\n  Conditionals: if <= n 1 n + fib - n 1 fib - n 2   (ops: < > <= >= == != not)\n  Variables:    let x + 2 3   or   = x 42   (built-ins: ans, pi, e, tau)\n  Functions:    defn sq x * x x   or   defn is_even n == % n 2 0\n  Built-ins:    neg, not, abs, sqrt, pow, min, max, sin, cos, tan, ln, log10, floor, ceil, round\n  Commands:     :ast <expr>  :type <expr>  :opt <expr>  :ir <expr|fn>  :emit <expr|fn>  :vars  :fns  :clear  :help  :quit\n"
 }
 
 fn format_vars(env: Env) -> str {
@@ -116,6 +116,30 @@ pub fn eval_line(mut env: Env, raw: str) -> Step {
         }
         let chunk = compile_stmt_preview(optimize_stmt(stmt))
         return Step.Output { text: chunk.disassemble() }
+    }
+    if line.starts_with(":emit ") {
+        let src = line[6..line.len()].trim()
+        if env.compiled_fns.get_view(src) is .Some(cfn) {
+            return Step.Output { text: emit_c_function(env, cfn) }
+        }
+        let stmt = parse_with(src, env.arities()) catch {
+            err => return Step.Output { text: format_error(src, err) }
+        }
+        let checked = check_stmt(env.symbols(), stmt) catch {
+            err => return Step.Output { text: format_error(src, err) }
+        }
+        let opt = optimize_stmt(stmt)
+        match opt {
+            .DefFn { def } => return Step.Output { text: emit_c_function(env, compile_fn(def)) }
+            _ => {
+                let ret_ty = match checked {
+                    .Value { ty } => ty
+                    .Fn { sig } => sig.ret
+                }
+                let chunk = compile_stmt_preview(opt)
+                return Step.Output { text: emit_c_program(env, chunk, ret_ty) }
+            }
+        }
     }
 
     // Dragon Book pipeline: Lex + Parse -> Semantic Analysis -> IR -> VM
@@ -355,6 +379,30 @@ test "optimizer folds constants, identities, and dead branches safely" {
     // Impure expressions must not swallow runtime errors.
     match eval_line(mut env, "* / 1 0 0") {
         Step.Output { text } => assert text.contains("division by zero")
+        _ => assert false
+    }
+}
+
+test "codegen emits valid C for expressions and recursive functions" {
+    let env = Env {}
+    let _ = eval_expr(mut env, "defn fib n if <= n 1 n + fib - n 1 fib - n 2")?
+
+    match eval_line(mut env, ":emit fib") {
+        Step.Output { text } => {
+            assert text.contains("static double sang_fib(double l0)")
+            assert text.contains("goto L0006;")
+            assert text.contains("sang_fib(a0)")
+        }
+        _ => assert false
+    }
+
+    match eval_line(mut env, ":emit fib 10") {
+        Step.Output { text } => {
+            assert text.contains("#include <math.h>")
+            assert text.contains("static double sang_fib(double l0);")
+            assert text.contains("int main(void)")
+            assert text.contains("sang_entry()")
+        }
         _ => assert false
     }
 }

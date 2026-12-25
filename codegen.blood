@@ -1,0 +1,189 @@
+namespace sang
+
+fn c_float(v: f64) -> str {
+    if std.f64.is_finite(v) && v == std.f64.trunc(v) && std.f64.abs(v) < 9007199254740992.0 {
+        let i = v.to_i64()
+        "$i.0"
+    } else {
+        "$v"
+    }
+}
+
+fn c_value(v: Value) -> str {
+    match v {
+        .Num { value } => c_float(value)
+        .Bool { value } => if value { "1.0" } else { "0.0" }
+    }
+}
+
+fn c_builtin_call(name: str, arity: u64) -> str {
+    if arity == 1 {
+        if name == "abs" { "fabs(a0)" }
+        else if name == "ln" { "log(a0)" }
+        else { "$name(a0)" }
+    } else if arity == 2 {
+        if name == "min" { "fmin(a0, a1)" }
+        else if name == "max" { "fmax(a0, a1)" }
+        else { "$name(a0, a1)" }
+    } else {
+        "sang_$name()"
+    }
+}
+
+fn collect_jump_targets(chunk: Chunk) -> Set<u64> {
+    let targets: Set<u64> = Set.new()
+    for i in 0..chunk.code.len() {
+        match chunk.code[i] {
+            .Jump { target } => {
+                let _ = targets.insert(target)
+            }
+            .JumpIfFalse { target } => {
+                let _ = targets.insert(target)
+            }
+            _ => {}
+        }
+    }
+    targets
+}
+
+fn emit_c_body(mut out: str, env: Env, chunk: Chunk) {
+    let targets = collect_jump_targets(chunk)
+    let stack_cap = chunk.code.len() + 16
+    out.push("    double s[$stack_cap];\n")
+    out.push("    int sp = 0;\n")
+
+    for i in 0..chunk.code.len() {
+        if targets.contains(i) {
+            out.push("L${format_addr(i)}:\n")
+        }
+        match chunk.code[i] {
+            .Push { value } => {
+                out.push("    s[sp++] = ${c_value(value)};\n")
+            }
+            .LoadLocal { slot } => {
+                out.push("    s[sp++] = l$slot;\n")
+            }
+            .LoadGlobal { name } => {
+                if name == "pi" {
+                    out.push("    s[sp++] = 3.14159265358979323846;\n")
+                } else if name == "e" {
+                    out.push("    s[sp++] = 2.71828182845904523536;\n")
+                } else if name == "tau" {
+                    out.push("    s[sp++] = 6.28318530717958647692;\n")
+                } else if name == "ans" {
+                    out.push("    s[sp++] = ${c_value(env.ans)};\n")
+                } else if env.vars.lookup(name) is .Some(v) {
+                    out.push("    s[sp++] = ${c_value(v)};\n")
+                } else {
+                    out.push("    s[sp++] = g_$name;\n")
+                }
+            }
+            .Unary { op } => match op {
+                .Neg => out.push("    s[sp - 1] = -s[sp - 1];\n")
+                .Not => out.push("    s[sp - 1] = (s[sp - 1] == 0.0) ? 1.0 : 0.0;\n")
+            }
+            .Binary { op } => {
+                let expr = match op {
+                    .Add => "a + b"
+                    .Sub => "a - b"
+                    .Mul => "a * b"
+                    .Div => "a / b"
+                    .Mod => "fmod(a, b)"
+                    .Pow => "pow(a, b)"
+                    .Lt => "(a < b) ? 1.0 : 0.0"
+                    .Gt => "(a > b) ? 1.0 : 0.0"
+                    .Le => "(a <= b) ? 1.0 : 0.0"
+                    .Ge => "(a >= b) ? 1.0 : 0.0"
+                    .Eq => "(a == b) ? 1.0 : 0.0"
+                    .Ne => "(a != b) ? 1.0 : 0.0"
+                }
+                out.push("    { double b = s[--sp]; double a = s[--sp]; s[sp++] = $expr; }\n")
+            }
+            .JumpIfFalse { target } => {
+                out.push("    if (s[--sp] == 0.0) goto L${format_addr(target)};\n")
+            }
+            .Jump { target } => {
+                out.push("    goto L${format_addr(target)};\n")
+            }
+            .Call { name, arity } => {
+                out.push("    { ")
+                let idx = arity
+                while idx > 0 {
+                    idx -= 1
+                    out.push("double a$idx = s[--sp]; ")
+                }
+                if env.compiled_fns.contains(name) {
+                    out.push("s[sp++] = sang_$name(")
+                    for j in 0..arity {
+                        if j > 0 { out.push(", ") }
+                        out.push("a$j")
+                    }
+                    out.push("); }\n")
+                } else {
+                    out.push("s[sp++] = ${c_builtin_call(name, arity)}; }\n")
+                }
+            }
+            .Return => {
+                out.push("    return s[--sp];\n")
+            }
+        }
+    }
+}
+
+fn emit_c_signature(mut out: str, cfn: CompiledFn) {
+    out.push("static double sang_${cfn.name}(")
+    if cfn.arity == 0 {
+        out.push("void")
+    } else {
+        for i in 0..cfn.arity {
+            if i > 0 { out.push(", ") }
+            out.push("double l$i")
+        }
+    }
+    out.push(")")
+}
+
+pub fn emit_c_function(env: Env, cfn: CompiledFn) -> str {
+    let out = ""
+    emit_c_signature(mut out, cfn)
+    out.push(" {\n")
+    emit_c_body(mut out, env, cfn.chunk)
+    out.push("}\n")
+    out
+}
+
+pub fn emit_c_program(env: Env, chunk: Chunk, ret_ty: Type) -> str {
+    let out = "/* Generated by Sang compiler (IR -> C11) */\n"
+    out.push("#include <math.h>\n")
+    out.push("#include <stdio.h>\n\n")
+
+    let keys = env.compiled_fns.keys_view()
+    if keys.len() > 0 {
+        for i in 0..keys.len() {
+            if env.compiled_fns.get_view(keys[i]) is .Some(cfn) {
+                emit_c_signature(mut out, cfn)
+                out.push(";\n")
+            }
+        }
+        out.push("\n")
+        for i in 0..keys.len() {
+            if env.compiled_fns.get_view(keys[i]) is .Some(cfn) {
+                out.push(emit_c_function(env, cfn))
+                out.push("\n")
+            }
+        }
+    }
+
+    out.push("static double sang_entry(void) {\n")
+    emit_c_body(mut out, env, chunk)
+    out.push("}\n\n")
+    out.push("int main(void) {\n")
+    out.push("    double r = sang_entry();\n")
+    match ret_ty {
+        .Num => out.push("    printf(\"%.15g\\n\", r);\n")
+        .Bool => out.push("    printf(\"%s\\n\", r != 0.0 ? \"true\" : \"false\");\n")
+    }
+    out.push("    return 0;\n")
+    out.push("}\n")
+    out
+}
