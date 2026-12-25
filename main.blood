@@ -1,0 +1,264 @@
+namespace repl
+
+pub enum Step {
+    Output { text: str }
+    Silent
+    Quit
+}
+
+fn help_text() -> str {
+    "Blood Prefix REPL (AST + Evaluator)\n  Expressions: + 2 2, * + 2 3 4, ^ 2 ^ 3 2, (+ 2 (* 3 4))\n  Conditionals: if <= n 1 n + fib - n 1 fib - n 2   (ops: < > <= >= == != not)\n  Variables:   let x + 2 3   or   = x 42   (built-ins: ans, pi, e, tau)\n  Functions:   defn sq x * x x   or   defn add (a b) + a b\n  Built-ins:   neg, not, abs, sqrt, pow, min, max, sin, cos, tan, ln, log10, floor, ceil, round\n  Commands:    :ast <expr>  :vars  :fns  :clear  :help  :quit\n"
+}
+
+fn format_vars(env: Env) -> str {
+    if env.vars.len() == 0 {
+        return "no variables defined (ans = ${format_num(env.ans)})\n"
+    }
+    let out = ""
+    let keys = env.vars.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if env.vars.lookup(k) is .Some(v) {
+            out.push("  $k = ${format_num(v)}\n")
+        }
+    }
+    out.push("  ans = ${format_num(env.ans)}\n")
+    out
+}
+
+fn format_fns(env: Env) -> str {
+    if env.fns.len() == 0 {
+        return "no functions defined\n"
+    }
+    let out = ""
+    let keys = env.fns.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if env.fns.get_view(k) is .Some(def) {
+            out.push("  ${def.format()}\n")
+        }
+    }
+    out
+}
+
+pub fn eval_line(mut env: Env, raw: str) -> Step {
+    let line = raw.trim()
+    if line.is_empty() {
+        return Step.Silent
+    }
+    if line == ":quit" || line == ":q" || line == "exit" {
+        return Step.Quit
+    }
+    if line == ":help" || line == "help" {
+        return Step.Output { text: help_text() }
+    }
+    if line == ":vars" {
+        return Step.Output { text: format_vars(env) }
+    }
+    if line == ":fns" {
+        return Step.Output { text: format_fns(env) }
+    }
+    if line == ":clear" {
+        env.vars = Map.new()
+        env.fns = Map.new()
+        env.ans = 0.0
+        return Step.Output { text: "cleared\n" }
+    }
+    if line.starts_with(":ast ") {
+        let src = line[5..line.len()].trim()
+        let stmt = parse_with(src, env.arities()) catch {
+            EvalError { msg } => return Step.Output { text: "error: $msg\n" }
+        }
+        return Step.Output { text: "${stmt.format()}\n" }
+    }
+
+    let stmt = parse_with(line, env.arities()) catch {
+        EvalError { msg } => return Step.Output { text: "error: $msg\n" }
+    }
+    let outcome = eval_stmt(mut env, stmt) catch {
+        EvalError { msg } => return Step.Output { text: "error: $msg\n" }
+    }
+    match outcome {
+        .Value { value } => Step.Output { text: "${format_num(value)}\n" }
+        .Defined { name, arity } => Step.Output { text: "defined $name/$arity\n" }
+    }
+}
+
+struct LineReader {
+    buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    pos: u64 = 0
+}
+
+fn find_newline(bytes: [u8], from: u64) -> Option<u64> {
+    for i in from..bytes.len() {
+        if bytes[i] == '\n' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn compact_reader(mut r: LineReader) {
+    if r.pos == 0 {
+        return
+    }
+    let view = r.buf.view_of()
+    let rem_len = view.len() - r.pos
+    let next = std.bytes.Bytes.with_capacity(rem_len)
+    for i in r.pos..view.len() {
+        next.push_byte(view[i])
+    }
+    r.buf = next
+    r.pos = 0
+}
+
+fn read_line(mut r: LineReader) -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    loop {
+        if find_newline(r.buf.view_of(), r.pos) is .Some(nl) {
+            let end = if nl > r.pos && r.buf.view_of()[nl - 1] == '\r' { nl - 1 } else { nl }
+            let slice = r.buf.view_of()[r.pos..end]
+            let line = std.text.from_utf8_slice(slice)?
+            r.pos = nl + 1
+            if r.pos >= r.buf.len() {
+                r.buf.clear()
+                r.pos = 0
+            }
+            return .Some(line)
+        }
+        compact_reader(mut r)
+        let n = std.sys.Stdio.read_in(mut r.buf)?
+        if n == 0 {
+            if r.pos < r.buf.len() {
+                let slice = r.buf.view_of()[r.pos..r.buf.len()]
+                let line = std.text.from_utf8_slice(slice)?
+                r.buf.clear()
+                r.pos = 0
+                return .Some(line)
+            }
+            return .None
+        }
+    }
+}
+
+pub fn run_repl() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let interactive = std.sys.Stdio.is_tty(0)
+    if interactive {
+        std.sys.Stdio.write_out("Blood Prefix REPL (e.g. + 2 2; defn sq x * x x; :help, :quit)\n")?
+    }
+
+    let env = Env {}
+    let reader = LineReader {}
+
+    loop {
+        if interactive {
+            std.sys.Stdio.write_out("> ")?
+        }
+        let .Some(line) = read_line(mut reader)? else {
+            if interactive {
+                std.sys.Stdio.write_out("\n")?
+            }
+            break
+        }
+        match eval_line(mut env, line) {
+            Step.Output { text } => std.sys.Stdio.write_out(text)?
+            Step.Silent => {}
+            Step.Quit => break
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    run_repl() catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("io error")
+            return 1
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("invalid utf-8 input")
+            return 1
+        }
+    }
+    0
+}
+
+test "parse builds expected AST" {
+    let stmt = parse("* + 2 3 4")?
+    let expected = Stmt.Eval {
+        expr: Expr.Binary {
+            op: .Mul
+            left: Expr.Binary {
+                op: .Add
+                left: Expr.Num { value: 2.0 }
+                right: Expr.Num { value: 3.0 }
+            }
+            right: Expr.Num { value: 4.0 }
+        }
+    }
+    assert stmt == expected
+    assert stmt.format() == "(* (+ 2 3) 4)"
+
+    let fn_stmt = parse("defn fib n if <= n 1 n + fib - n 1 fib - n 2")?
+    assert fn_stmt.format() == "(defn fib (n) (if (<= n 1) n (+ (fib (- n 1)) (fib (- n 2)))))"
+}
+
+test "conditionals and comparisons" {
+    let env = Env {}
+    assert eval_expr(mut env, "< 2 3")? == 1.0
+    assert eval_expr(mut env, ">= 2 3")? == 0.0
+    assert eval_expr(mut env, "== 5 5")? == 1.0
+    assert eval_expr(mut env, "!= 5 5")? == 0.0
+    assert eval_expr(mut env, "not 0")? == 1.0
+    assert eval_expr(mut env, "not 7")? == 0.0
+    // Short-circuit: dead branch divides by zero and must not run.
+    assert eval_expr(mut env, "if < 1 2 42 / 1 0")? == 42.0
+    assert eval_expr(mut env, "if > 1 2 / 1 0 99")? == 99.0
+}
+
+test "user-defined functions and recursion" {
+    let env = Env {}
+    let _ = eval_expr(mut env, "defn sq x * x x")?
+    assert eval_expr(mut env, "sq 9")? == 81.0
+
+    let _ = eval_expr(mut env, "defn hypot (a b) sqrt + sq a sq b")?
+    assert eval_expr(mut env, "hypot 3 4")? == 5.0
+
+    let _ = eval_expr(mut env, "defn fact n if <= n 1 1 * n fact - n 1")?
+    assert eval_expr(mut env, "fact 6")? == 720.0
+
+    let _ = eval_expr(mut env, "defn fib n if <= n 1 n + fib - n 1 fib - n 2")?
+    assert eval_expr(mut env, "fib 10")? == 55.0
+
+    // Parameters do not clobber outer variables.
+    let _ = eval_expr(mut env, "let x 100")?
+    assert eval_expr(mut env, "sq 3")? == 9.0
+    assert eval_expr(mut env, "x")? == 100.0
+}
+
+test "recursion limit and errors do not crash" {
+    let env = Env {}
+    let _ = eval_expr(mut env, "defn loop n loop + n 1")?
+    match eval_line(mut env, "loop 0") {
+        Step.Output { text } => assert text.contains("recursion depth limit")
+        _ => assert false
+    }
+    match eval_line(mut env, "/ 1 0") {
+        Step.Output { text } => assert text.contains("division by zero")
+        _ => assert false
+    }
+    match eval_line(mut env, "+ unknown 1") {
+        Step.Output { text } => assert text.contains("undefined variable")
+        _ => assert false
+    }
+}
+
+test "repl session with defn, :fns, :ast, and captured stdio" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("defn fib n if <= n 1 n + fib - n 1 fib - n 2\nfib 10\n:fns\n:ast fib 10\n:quit\n")
+        run_repl()?
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("defined fib/1\n")
+        assert out.contains("55\n")
+        assert out.contains("(defn fib (n)")
+        assert out.contains("(fib 10)\n")
+    }
+}

@@ -1,0 +1,125 @@
+namespace repl
+
+pub struct EvalError {
+    pub msg: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum BinOp {
+    Add
+    Sub
+    Mul
+    Div
+    Mod
+    Pow
+    Lt
+    Gt
+    Le
+    Ge
+    Eq
+    Ne
+}
+
+@derive(Copy, Eq, Show)
+pub enum UnaryOp {
+    Neg
+    Not
+}
+
+@derive(Eq)
+pub enum Expr {
+    Num { value: f64 }
+    Var { name: str }
+    Unary { op: UnaryOp, arg: Expr }
+    Binary { op: BinOp, left: Expr, right: Expr }
+    If { cond: Expr, then_br: Expr, else_br: Expr }
+    Call { name: str, args: Vec<Expr> }
+}
+
+@derive(Eq)
+pub struct FnDef {
+    pub name: str
+    pub params: Vec<str>
+    pub body: Expr
+}
+
+@derive(Eq)
+pub enum Stmt {
+    Eval { expr: Expr }
+    Assign { name: str, expr: Expr }
+    DefFn { def: FnDef }
+}
+
+pub fn format_num(v: f64) -> str {
+    if std.f64.is_finite(v) && v == std.f64.trunc(v) && std.f64.abs(v) < 9007199254740992.0 {
+        let i = v.to_i64()
+        "$i"
+    } else {
+        "$v"
+    }
+}
+
+pub fn BinOp.symbol(op: BinOp) -> str {
+    match op {
+        .Add => "+"
+        .Sub => "-"
+        .Mul => "*"
+        .Div => "/"
+        .Mod => "%"
+        .Pow => "^"
+        .Lt => "<"
+        .Gt => ">"
+        .Le => "<="
+        .Ge => ">="
+        .Eq => "=="
+        .Ne => "!="
+    }
+}
+
+pub fn UnaryOp.symbol(op: UnaryOp) -> str {
+    match op {
+        .Neg => "neg"
+        .Not => "not"
+    }
+}
+
+pub fn Expr.format(expr: Expr) -> str {
+    match expr {
+        .Num { value } => format_num(value)
+        .Var { name } => name.clone()
+        .Unary { op, arg } => "(${op.symbol()} ${arg.format()})"
+        .Binary { op, left, right } => "(${op.symbol()} ${left.format()} ${right.format()})"
+        .If { cond, then_br, else_br } => "(if ${cond.format()} ${then_br.format()} ${else_br.format()})"
+        .Call { name, args } => {
+            let out = "($name"
+            for i in 0..args.len() {
+                out.push(" ")
+                out.push(args[i].format())
+            }
+            out.push(")")
+            out
+        }
+    }
+}
+
+pub fn FnDef.format(def: FnDef) -> str {
+    let out = "(defn ${def.name} ("
+    for i in 0..def.params.len() {
+        if i > 0 {
+            out.push(" ")
+        }
+        out.push(def.params[i])
+    }
+    out.push(") ")
+    out.push(def.body.format())
+    out.push(")")
+    out
+}
+
+pub fn Stmt.format(stmt: Stmt) -> str {
+    match stmt {
+        .Eval { expr } => expr.format()
+        .Assign { name, expr } => "(let $name ${expr.format()})"
+        .DefFn { def } => def.format()
+    }
+}
