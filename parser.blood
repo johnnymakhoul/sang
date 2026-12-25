@@ -3,6 +3,7 @@ namespace sang
 pub enum Token {
     Num { value: f64 }
     Bool { value: bool }
+    Str { value: str }
     Ident { name: str }
     Plus
     Minus
@@ -18,6 +19,8 @@ pub enum Token {
     Ne
     LParen
     RParen
+    LBracket
+    RBracket
     Eq
     Eof
 }
@@ -74,6 +77,48 @@ pub fn tokenize(src: str) -> Vec<SpannedToken> fails { EvalError } {
             while i < n && src.byte(i) != '\n' {
                 i += 1
             }
+        } else if b == '"' {
+            let start = i
+            i += 1
+            let buf = std.bytes.Bytes.new()
+            let closed = false
+            while i < n {
+                let c = src.byte(i)
+                if c == '"' {
+                    i += 1
+                    closed = true
+                    break
+                } else if c == '\\' {
+                    i += 1
+                    if i >= n {
+                        fail EvalError { msg: "unterminated escape in string", span: .Some(Span { start, end: i }) }
+                    }
+                    let esc = src.byte(i)
+                    i += 1
+                    if esc == 'n' {
+                        buf.push_byte('\n')
+                    } else if esc == 't' {
+                        buf.push_byte('\t')
+                    } else if esc == '"' {
+                        buf.push_byte('"')
+                    } else if esc == '\\' {
+                        buf.push_byte('\\')
+                    } else {
+                        buf.push_byte(esc)
+                    }
+                } else {
+                    buf.push_byte(c)
+                    i += 1
+                }
+            }
+            if !closed {
+                fail EvalError { msg: "unterminated string literal", span: .Some(Span { start, end: i }) }
+            }
+            let sp = Span { start, end: i }
+            let text = buf.to_str() catch {
+                std.Malformed { .. } => fail EvalError { msg: "invalid utf-8 in string literal", span: .Some(sp) }
+            }
+            tokens.push(SpannedToken { tok: Token.Str { value: text }, span: sp })
         } else if starts_number(src, i) {
             let start = i
             if b == '-' {
@@ -166,6 +211,10 @@ pub fn tokenize(src: str) -> Vec<SpannedToken> fails { EvalError } {
                 tokens.push(SpannedToken { tok: Token.LParen, span: sp })
             } else if b == ')' {
                 tokens.push(SpannedToken { tok: Token.RParen, span: sp })
+            } else if b == '[' {
+                tokens.push(SpannedToken { tok: Token.LBracket, span: sp })
+            } else if b == ']' {
+                tokens.push(SpannedToken { tok: Token.RBracket, span: sp })
             } else {
                 fail EvalError { msg: "unexpected character", span: .Some(sp) }
             }
@@ -198,10 +247,10 @@ fn advance(mut p: Parser) -> SpannedToken {
     st
 }
 
-fn builtin_arity(name: str) -> Option<u64> {
-    if name == "abs" || name == "sqrt" || name == "sin" || name == "cos" || name == "tan" || name == "ln" || name == "log10" || name == "floor" || name == "ceil" || name == "round" {
+pub fn builtin_arity(name: str) -> Option<u64> {
+    if name == "abs" || name == "sqrt" || name == "sin" || name == "cos" || name == "tan" || name == "ln" || name == "log10" || name == "floor" || name == "ceil" || name == "round" || name == "len" || name == "head" || name == "tail" || name == "empty" {
         .Some(1)
-    } else if name == "pow" || name == "min" || name == "max" {
+    } else if name == "pow" || name == "min" || name == "max" || name == "concat" || name == "cons" || name == "nth" {
         .Some(2)
     } else {
         .None
@@ -216,78 +265,7 @@ fn lookup_arity(p: Parser, name: str) -> Option<u64> {
     }
 }
 
-fn parse_binary(mut p: Parser, op: BinOp, op_span: Span) -> Expr fails { EvalError } {
-    let left = parse_expr(mut p)?
-    let right = parse_expr(mut p)?
-    let span = Span { start: op_span.start, end: right.span().end }
-    Expr.Binary { op, left, right, span }
-}
-
-fn parse_expr(mut p: Parser) -> Expr fails { EvalError } {
-    let st = advance(mut p)
-    match st.tok {
-        Token.Num { value } => Expr.Num { value, span: st.span }
-        Token.Bool { value } => Expr.Bool { value, span: st.span }
-        Token.Plus => parse_binary(mut p, .Add, st.span)?
-        Token.Minus => parse_binary(mut p, .Sub, st.span)?
-        Token.Star => parse_binary(mut p, .Mul, st.span)?
-        Token.Slash => parse_binary(mut p, .Div, st.span)?
-        Token.Percent => parse_binary(mut p, .Mod, st.span)?
-        Token.Caret => parse_binary(mut p, .Pow, st.span)?
-        Token.Lt => parse_binary(mut p, .Lt, st.span)?
-        Token.Gt => parse_binary(mut p, .Gt, st.span)?
-        Token.Le => parse_binary(mut p, .Le, st.span)?
-        Token.Ge => parse_binary(mut p, .Ge, st.span)?
-        Token.EqEq => parse_binary(mut p, .Eq, st.span)?
-        Token.Ne => parse_binary(mut p, .Ne, st.span)?
-        Token.Ident { name } => {
-            if name == "if" {
-                let cond = parse_expr(mut p)?
-                let then_br = parse_expr(mut p)?
-                let else_br = parse_expr(mut p)?
-                let span = Span { start: st.span.start, end: else_br.span().end }
-                Expr.If { cond, then_br, else_br, span }
-            } else if name == "neg" {
-                let arg = parse_expr(mut p)?
-                let span = Span { start: st.span.start, end: arg.span().end }
-                Expr.Unary { op: .Neg, arg, span }
-            } else if name == "not" {
-                let arg = parse_expr(mut p)?
-                let span = Span { start: st.span.start, end: arg.span().end }
-                Expr.Unary { op: .Not, arg, span }
-            } else if lookup_arity(p, name) is .Some(arity) {
-                let args: Vec<Expr> = []
-                let end = st.span.end
-                for _i in 0..arity {
-                    let arg = parse_expr(mut p)?
-                    end = arg.span().end
-                    args.push(arg)
-                }
-                Expr.Call { name, args, span: Span { start: st.span.start, end } }
-            } else {
-                Expr.Var { name, span: st.span }
-            }
-        }
-        Token.LParen => {
-            let inner = parse_expr(mut p)?
-            let close = advance(mut p)
-            if !(close.tok is Token.RParen) {
-                fail EvalError { msg: "expected ')'", span: .Some(close.span) }
-            }
-            inner
-        }
-        Token.Eof => fail EvalError { msg: "unexpected end of expression", span: .Some(st.span) }
-        _ => fail EvalError { msg: "expected prefix expression", span: .Some(st.span) }
-    }
-}
-
-fn parse_defn(mut p: Parser) -> Stmt fails { EvalError } {
-    let name_tok = advance(mut p)
-    let fn_name = match name_tok.tok {
-        Token.Ident { name } => name
-        _ => fail EvalError { msg: "expected function name after 'defn'", span: .Some(name_tok.span) }
-    }
-
+fn parse_param_list(mut p: Parser) -> (Vec<str>, Vec<Span>) fails { EvalError } {
     let params: Vec<str> = []
     let param_spans: Vec<Span> = []
     if peek(p).tok is Token.LParen {
@@ -311,6 +289,117 @@ fn parse_defn(mut p: Parser) -> Stmt fails { EvalError } {
     } else {
         fail EvalError { msg: "expected parameter name or '(params...)'", span: .Some(peek(p).span) }
     }
+    (params, param_spans)
+}
+
+fn parse_binary(mut p: Parser, op: BinOp, op_span: Span) -> Expr fails { EvalError } {
+    let left = parse_expr(mut p)?
+    let right = parse_expr(mut p)?
+    let span = Span { start: op_span.start, end: right.span().end }
+    Expr.Binary { op, left, right, span }
+}
+
+fn parse_expr(mut p: Parser) -> Expr fails { EvalError } {
+    let st = advance(mut p)
+    match st.tok {
+        Token.Num { value } => Expr.Num { value, span: st.span }
+        Token.Bool { value } => Expr.Bool { value, span: st.span }
+        Token.Str { value } => Expr.Str { value, span: st.span }
+        Token.LBracket => {
+            let items: Vec<Expr> = []
+            while !(peek(p).tok is Token.RBracket) {
+                if peek(p).tok is Token.Eof {
+                    fail EvalError { msg: "unterminated list literal", span: .Some(peek(p).span) }
+                }
+                items.push(parse_expr(mut p)?)
+            }
+            let close = advance(mut p)
+            Expr.List { items, span: Span { start: st.span.start, end: close.span.end } }
+        }
+        Token.Plus => parse_binary(mut p, .Add, st.span)?
+        Token.Minus => parse_binary(mut p, .Sub, st.span)?
+        Token.Star => parse_binary(mut p, .Mul, st.span)?
+        Token.Slash => parse_binary(mut p, .Div, st.span)?
+        Token.Percent => parse_binary(mut p, .Mod, st.span)?
+        Token.Caret => parse_binary(mut p, .Pow, st.span)?
+        Token.Lt => parse_binary(mut p, .Lt, st.span)?
+        Token.Gt => parse_binary(mut p, .Gt, st.span)?
+        Token.Le => parse_binary(mut p, .Le, st.span)?
+        Token.Ge => parse_binary(mut p, .Ge, st.span)?
+        Token.EqEq => parse_binary(mut p, .Eq, st.span)?
+        Token.Ne => parse_binary(mut p, .Ne, st.span)?
+        Token.Ident { name } => {
+            if name == "if" {
+                let cond = parse_expr(mut p)?
+                let then_br = parse_expr(mut p)?
+                let else_br = parse_expr(mut p)?
+                let span = Span { start: st.span.start, end: else_br.span().end }
+                Expr.If { cond, then_br, else_br, span }
+            } else if name == "fn" {
+                let (params, param_spans) = parse_param_list(mut p)?
+                let body = parse_expr(mut p)?
+                let span = Span { start: st.span.start, end: body.span().end }
+                Expr.Lambda { params, param_spans, body, span }
+            } else if name == "call" {
+                let callee = parse_expr(mut p)?
+                let arg = parse_expr(mut p)?
+                let span = Span { start: st.span.start, end: arg.span().end }
+                Expr.CallExpr { callee, args: [arg], span }
+            } else if name == "neg" {
+                let arg = parse_expr(mut p)?
+                let span = Span { start: st.span.start, end: arg.span().end }
+                Expr.Unary { op: .Neg, arg, span }
+            } else if name == "not" {
+                let arg = parse_expr(mut p)?
+                let span = Span { start: st.span.start, end: arg.span().end }
+                Expr.Unary { op: .Not, arg, span }
+            } else if lookup_arity(p, name) is .Some(arity) {
+                let args: Vec<Expr> = []
+                let end = st.span.end
+                for _i in 0..arity {
+                    let arg = parse_expr(mut p)?
+                    end = arg.span().end
+                    args.push(arg)
+                }
+                Expr.Call { name, args, span: Span { start: st.span.start, end } }
+            } else {
+                Expr.Var { name, span: st.span }
+            }
+        }
+        Token.LParen => {
+            if peek(p).tok is Token.Ident { name } && name == "call" {
+                let _ = advance(mut p)
+                let callee = parse_expr(mut p)?
+                let args: Vec<Expr> = []
+                while !(peek(p).tok is Token.RParen) {
+                    if peek(p).tok is Token.Eof {
+                        fail EvalError { msg: "unterminated '(call ...)'", span: .Some(peek(p).span) }
+                    }
+                    args.push(parse_expr(mut p)?)
+                }
+                let close = advance(mut p)
+                return Expr.CallExpr { callee, args, span: Span { start: st.span.start, end: close.span.end } }
+            }
+            let inner = parse_expr(mut p)?
+            let close = advance(mut p)
+            if !(close.tok is Token.RParen) {
+                fail EvalError { msg: "expected ')'", span: .Some(close.span) }
+            }
+            inner
+        }
+        Token.Eof => fail EvalError { msg: "unexpected end of expression", span: .Some(st.span) }
+        _ => fail EvalError { msg: "expected prefix expression", span: .Some(st.span) }
+    }
+}
+
+fn parse_defn(mut p: Parser) -> Stmt fails { EvalError } {
+    let name_tok = advance(mut p)
+    let fn_name = match name_tok.tok {
+        Token.Ident { name } => name
+        _ => fail EvalError { msg: "expected function name after 'defn'", span: .Some(name_tok.span) }
+    }
+
+    let (params, param_spans) = parse_param_list(mut p)?
 
     // Register self-arity before parsing body so recursive calls parse cleanly.
     p.arities.insert(fn_name.clone(), params.len())

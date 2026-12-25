@@ -15,12 +15,20 @@ pub struct EvalError {
 pub enum Type {
     Num
     Bool
+    Str
+    List
+    Fn
+    Any
 }
 
 pub fn Type.name(t: Type) -> str {
     match t {
         .Num => "Num"
         .Bool => "Bool"
+        .Str => "Str"
+        .List => "List"
+        .Fn => "Fn"
+        .Any => "Any"
     }
 }
 
@@ -28,13 +36,7 @@ pub fn Type.name(t: Type) -> str {
 pub enum Value {
     Num { value: f64 }
     Bool { value: bool }
-}
-
-pub fn Value.ty(v: Value) -> Type {
-    match v {
-        .Num { .. } => .Num
-        .Bool { .. } => .Bool
-    }
+    Obj { id: ObjId }
 }
 
 pub fn format_num(v: f64) -> str {
@@ -50,6 +52,7 @@ pub fn Value.format(v: Value) -> str {
     match v {
         .Num { value } => format_num(value)
         .Bool { value } => if value { "true" } else { "false" }
+        .Obj { id } => "<obj#${id.index}>"
     }
 }
 
@@ -97,22 +100,30 @@ pub enum UnaryOp {
 pub enum Expr {
     Num { value: f64, span: Span }
     Bool { value: bool, span: Span }
+    Str { value: str, span: Span }
+    List { items: Vec<Expr>, span: Span }
     Var { name: str, span: Span }
     Unary { op: UnaryOp, arg: Expr, span: Span }
     Binary { op: BinOp, left: Expr, right: Expr, span: Span }
     If { cond: Expr, then_br: Expr, else_br: Expr, span: Span }
     Call { name: str, args: Vec<Expr>, span: Span }
+    Lambda { params: Vec<str>, param_spans: Vec<Span>, body: Expr, span: Span }
+    CallExpr { callee: Expr, args: Vec<Expr>, span: Span }
 }
 
 pub fn Expr.span(expr: Expr) -> Span {
     match expr {
         .Num { span, .. } => span
         .Bool { span, .. } => span
+        .Str { span, .. } => span
+        .List { span, .. } => span
         .Var { span, .. } => span
         .Unary { span, .. } => span
         .Binary { span, .. } => span
         .If { span, .. } => span
         .Call { span, .. } => span
+        .Lambda { span, .. } => span
+        .CallExpr { span, .. } => span
     }
 }
 
@@ -160,12 +171,42 @@ pub fn Expr.format(expr: Expr) -> str {
     match expr {
         .Num { value, .. } => format_num(value)
         .Bool { value, .. } => if value { "true" } else { "false" }
+        .Str { value, .. } => "\"$value\""
+        .List { items, .. } => {
+            let out = "["
+            for i in 0..items.len() {
+                if i > 0 { out.push(" ") }
+                out.push(items[i].format())
+            }
+            out.push("]")
+            out
+        }
         .Var { name, .. } => name.clone()
         .Unary { op, arg, .. } => "(${op.symbol()} ${arg.format()})"
         .Binary { op, left, right, .. } => "(${op.symbol()} ${left.format()} ${right.format()})"
         .If { cond, then_br, else_br, .. } => "(if ${cond.format()} ${then_br.format()} ${else_br.format()})"
         .Call { name, args, .. } => {
             let out = "($name"
+            for i in 0..args.len() {
+                out.push(" ")
+                out.push(args[i].format())
+            }
+            out.push(")")
+            out
+        }
+        .Lambda { params, body, .. } => {
+            let out = "(fn ("
+            for i in 0..params.len() {
+                if i > 0 { out.push(" ") }
+                out.push(params[i])
+            }
+            out.push(") ")
+            out.push(body.format())
+            out.push(")")
+            out
+        }
+        .CallExpr { callee, args, .. } => {
+            let out = "(call ${callee.format()}"
             for i in 0..args.len() {
                 out.push(" ")
                 out.push(args[i].format())

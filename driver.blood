@@ -18,7 +18,8 @@ fn is_blank_or_comment(line: str) -> bool {
 
 pub fn check_source(path: str, src: str) -> u64 fails { FileError } {
     let lines = src.lines()
-    let env = Env {}
+    let arities: Map<str, u64> = Map.new()
+    let syms = SymTable {}
     let count: u64 = 0
 
     for i in 0..lines.len() {
@@ -27,10 +28,10 @@ pub fn check_source(path: str, src: str) -> u64 fails { FileError } {
         if is_blank_or_comment(line) {
             continue
         }
-        let stmt = parse_with(line, env.arities()) catch {
+        let stmt = parse_with(line, arities) catch {
             err => fail FileError { path: path.clone(), line_no, line: line.clone(), err }
         }
-        let checked = check_stmt(env.symbols(), stmt) catch {
+        let checked = check_stmt(syms, stmt) catch {
             err => fail FileError { path: path.clone(), line_no, line: line.clone(), err }
         }
         // Record declarations in the symbol table without executing anything.
@@ -40,30 +41,23 @@ pub fn check_source(path: str, src: str) -> u64 fails { FileError } {
                     .Fn { sig } => sig.clone()
                     .Value { ty } => FnSig { params: [], ret: ty }
                 }
-                env.fns.insert(def.name.clone(), def.clone())
-                env.fn_sigs.insert(def.name.clone(), sig)
+                arities.insert(def.name.clone(), def.params.len())
+                syms.fns.insert(def.name.clone(), sig)
             }
             .Assign { name, .. } => {
                 let ty = match checked {
                     .Value { ty } => ty
                     .Fn { sig } => sig.ret
                 }
-                let placeholder = match ty {
-                    .Num => Value.Num { value: 0.0 }
-                    .Bool => Value.Bool { value: false }
-                }
-                env.vars.insert(name.clone(), placeholder)
-                env.ans = placeholder
+                syms.vars.insert(name.clone(), ty)
+                syms.ans_ty = ty
             }
             .Eval { .. } => {
                 let ty = match checked {
                     .Value { ty } => ty
                     .Fn { sig } => sig.ret
                 }
-                env.ans = match ty {
-                    .Num => Value.Num { value: 0.0 }
-                    .Bool => Value.Bool { value: false }
-                }
+                syms.ans_ty = ty
             }
         }
         count += 1
@@ -72,7 +66,7 @@ pub fn check_source(path: str, src: str) -> u64 fails { FileError } {
     count
 }
 
-pub fn run_source(path: str, src: str) -> Option<Value> fails { FileError } {
+pub fn run_source(path: str, src: str) -> Option<str> fails { FileError } {
     let lines = src.lines()
     let env = Env {}
     let last: Option<Value> = .None
@@ -97,7 +91,11 @@ pub fn run_source(path: str, src: str) -> Option<Value> fails { FileError } {
         }
     }
 
-    last
+    if last is .Some(v) {
+        .Some(env.heap.format_value(v))
+    } else {
+        .None
+    }
 }
 
 pub fn compile_source_to_c(path: str, src: str) -> str fails { FileError } {
@@ -153,7 +151,9 @@ pub fn compile_source_to_c(path: str, src: str) -> str fails { FileError } {
             err: EvalError { msg: "program has no entry expression to compile" }
         }
     }
-    emit_c_program(env, chunk, entry_ty)
+    emit_c_program(env, chunk, entry_ty) catch {
+        err => fail FileError { path: path.clone(), line_no: 1, line: "", err }
+    }
 }
 
 pub fn default_output_path(input: str) -> str {

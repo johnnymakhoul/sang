@@ -6,7 +6,45 @@ fn pop_val(mut stack: Vec<Value>) -> Value fails { EvalError } {
     }
 }
 
-fn vm_run_depth(env: Env, chunk: Chunk, locals: Vec<Value>, depth: u64) -> Value fails { EvalError } {
+fn gather_roots(env: Env, stack: Vec<Value>, locals: Vec<Value>, captures: Vec<Value>, parent_roots: Vec<Value>) -> Vec<Value> {
+    let roots: Vec<Value> = []
+    let keys = env.vars.keys_view()
+    for i in 0..keys.len() {
+        if env.vars.lookup(keys[i]) is .Some(v) {
+            roots.push(v)
+        }
+    }
+    roots.push(env.ans)
+    for i in 0..parent_roots.len() {
+        roots.push(parent_roots[i])
+    }
+    for i in 0..stack.len() {
+        roots.push(stack[i])
+    }
+    for i in 0..locals.len() {
+        roots.push(locals[i])
+    }
+    for i in 0..captures.len() {
+        roots.push(captures[i])
+    }
+    roots
+}
+
+fn maybe_gc(mut env: Env, stack: Vec<Value>, locals: Vec<Value>, captures: Vec<Value>, parent_roots: Vec<Value>) {
+    if env.heap.live_count >= env.heap.gc_threshold {
+        let roots = gather_roots(env, stack, locals, captures, parent_roots)
+        let _ = env.heap.collect(roots)
+    }
+}
+
+fn vm_run_depth(
+    mut env: Env,
+    chunk: Chunk,
+    locals: Vec<Value>,
+    captures: Vec<Value>,
+    parent_roots: Vec<Value>,
+    depth: u64,
+) -> Value fails { EvalError } {
     if depth > MAX_CALL_DEPTH {
         fail EvalError { msg: "recursion depth limit exceeded" }
     }
@@ -21,11 +59,54 @@ fn vm_run_depth(env: Env, chunk: Chunk, locals: Vec<Value>, depth: u64) -> Value
 
         match op {
             .Push { value } => stack.push(value)
+            .PushStr { text } => {
+                maybe_gc(mut env, stack, locals, captures, parent_roots)
+                let v = env.heap.alloc_str(text.clone())
+                stack.push(v)
+            }
+            .MakeList { count } => {
+                if stack.len() < count {
+                    fail EvalError { msg: "vm stack underflow building list" }
+                }
+                let base = stack.len() - count
+                let items: Vec<Value> = []
+                for i in base..stack.len() {
+                    items.push(stack[i])
+                }
+                for _i in 0..count {
+                    let _ = pop_val(mut stack)?
+                }
+                maybe_gc(mut env, stack, locals, captures, parent_roots)
+                let v = env.heap.alloc_list(move items)
+                stack.push(v)
+            }
+            .MakeClosure { name, arity, chunk: fn_chunk, capture_count } => {
+                if stack.len() < capture_count {
+                    fail EvalError { msg: "vm stack underflow building closure" }
+                }
+                let base = stack.len() - capture_count
+                let cap_vals: Vec<Value> = []
+                for i in base..stack.len() {
+                    cap_vals.push(stack[i])
+                }
+                for _i in 0..capture_count {
+                    let _ = pop_val(mut stack)?
+                }
+                maybe_gc(mut env, stack, locals, captures, parent_roots)
+                let v = env.heap.alloc_closure(name.clone(), arity, fn_chunk.clone(), move cap_vals)
+                stack.push(v)
+            }
             .LoadLocal { slot } => {
                 if slot >= locals.len() {
                     fail EvalError { msg: "invalid local slot $slot" }
                 }
                 stack.push(locals[slot])
+            }
+            .LoadCapture { slot } => {
+                if slot >= captures.len() {
+                    fail EvalError { msg: "invalid capture slot $slot" }
+                }
+                stack.push(captures[slot])
             }
             .LoadGlobal { name } => {
                 stack.push(lookup_var(env, name, Span {})?)
@@ -62,8 +143,8 @@ fn vm_run_depth(env: Env, chunk: Chunk, locals: Vec<Value>, depth: u64) -> Value
                     .Gt => Value.Bool { value: expect_num(lv, Span {})? > expect_num(rv, Span {})? }
                     .Le => Value.Bool { value: expect_num(lv, Span {})? <= expect_num(rv, Span {})? }
                     .Ge => Value.Bool { value: expect_num(lv, Span {})? >= expect_num(rv, Span {})? }
-                    .Eq => Value.Bool { value: lv == rv }
-                    .Ne => Value.Bool { value: lv != rv }
+                    .Eq => Value.Bool { value: env.heap.values_eq(lv, rv) }
+                    .Ne => Value.Bool { value: !env.heap.values_eq(lv, rv) }
                 }
                 stack.push(out)
             }
@@ -88,11 +169,44 @@ fn vm_run_depth(env: Env, chunk: Chunk, locals: Vec<Value>, depth: u64) -> Value
                 for _i in 0..arity {
                     let _ = pop_val(mut stack)?
                 }
-                let res = if env.compiled_fns.get_view(name) is .Some(cfn) {
-                    vm_run_depth(env, cfn.chunk, args, depth + 1)?
+                let res = if env.compiled_fns.get_cloned(name) is .Some(cfn) {
+                    let child_roots = gather_roots(env, stack, locals, captures, parent_roots)
+                    vm_run_depth(mut env, cfn.chunk, args, [], child_roots, depth + 1)?
                 } else {
-                    eval_builtin(name, args, Span {})?
+                    maybe_gc(mut env, stack, locals, captures, parent_roots)
+                    eval_builtin(mut env.heap, name, args, Span {})?
                 }
+                stack.push(res)
+            }
+            .CallValue { arity } => {
+                if stack.len() < arity + 1 {
+                    fail EvalError { msg: "vm stack underflow in closure call" }
+                }
+                let base = stack.len() - arity
+                let args: Vec<Value> = []
+                for i in base..stack.len() {
+                    args.push(stack[i])
+                }
+                for _i in 0..arity {
+                    let _ = pop_val(mut stack)?
+                }
+                let callee = pop_val(mut stack)?
+                let .Obj { id } = callee else {
+                    fail EvalError { msg: "cannot call non-function value" }
+                }
+                let .Some(obj) = env.heap.get_view(id) else {
+                    fail EvalError { msg: "dangling closure reference" }
+                }
+                let (fn_arity, fn_chunk, fn_caps) = match obj {
+                    .Closure { arity: a, chunk: c, captures: caps, .. } => (a, c.clone(), caps.clone())
+                    _ => fail EvalError { msg: "cannot call non-function value" }
+                }
+                if args.len() != fn_arity {
+                    fail EvalError { msg: "closure expects $fn_arity argument(s), got ${args.len()}" }
+                }
+                let child_roots = gather_roots(env, stack, locals, captures, parent_roots)
+                child_roots.push(callee)
+                let res = vm_run_depth(mut env, fn_chunk, args, fn_caps, child_roots, depth + 1)?
                 stack.push(res)
             }
             .Return => {
@@ -104,6 +218,6 @@ fn vm_run_depth(env: Env, chunk: Chunk, locals: Vec<Value>, depth: u64) -> Value
     pop_val(mut stack)?
 }
 
-pub fn vm_run(env: Env, chunk: Chunk) -> Value fails { EvalError } {
-    vm_run_depth(env, chunk, [], 0)?
+pub fn vm_run(mut env: Env, chunk: Chunk) -> Value fails { EvalError } {
+    vm_run_depth(mut env, chunk, [], [], [], 0)?
 }

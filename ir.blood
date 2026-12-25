@@ -3,13 +3,18 @@ namespace sang
 @derive(Eq)
 pub enum Op {
     Push { value: Value }
+    PushStr { text: str }
+    MakeList { count: u64 }
+    MakeClosure { name: str, arity: u64, chunk: Chunk, capture_count: u64 }
     LoadLocal { slot: u64 }
+    LoadCapture { slot: u64 }
     LoadGlobal { name: str }
     Unary { op: UnaryOp }
     Binary { op: BinOp }
     JumpIfFalse { target: u64 }
     Jump { target: u64 }
     Call { name: str, arity: u64 }
+    CallValue { arity: u64 }
     Return
 }
 
@@ -40,7 +45,11 @@ fn format_addr(addr: u64) -> str {
 pub fn Op.format(op: Op) -> str {
     match op {
         .Push { value } => "PUSH ${value.format()}"
+        .PushStr { text } => "PUSH_STR \"$text\""
+        .MakeList { count } => "MAKE_LIST $count"
+        .MakeClosure { name, arity, capture_count, .. } => "MAKE_CLOSURE $name/$arity (captures=$capture_count)"
         .LoadLocal { slot } => "LOAD_LOCAL $slot"
+        .LoadCapture { slot } => "LOAD_CAPTURE $slot"
         .LoadGlobal { name } => "LOAD_GLOBAL $name"
         .Unary { op: uop } => match uop {
             .Neg => "NEG"
@@ -63,6 +72,7 @@ pub fn Op.format(op: Op) -> str {
         .JumpIfFalse { target } => "JUMP_IF_FALSE ${format_addr(target)}"
         .Jump { target } => "JUMP ${format_addr(target)}"
         .Call { name, arity } => "CALL $name/$arity"
+        .CallValue { arity } => "CALL_VALUE/$arity"
         .Return => "RETURN"
     }
 }
@@ -75,54 +85,159 @@ pub fn Chunk.disassemble(chunk: Chunk) -> str {
     out
 }
 
-fn emit_expr(mut code: Vec<Op>, locals: Map<str, u64>, expr: Expr) {
+fn collect_free_vars(
+    expr: Expr,
+    bound: Set<str>,
+    outer_locals: Map<str, u64>,
+    outer_captures: Map<str, u64>,
+    mut out: Vec<str>,
+    mut seen: Set<str>,
+) {
+    match expr {
+        .Num { .. } | .Bool { .. } | .Str { .. } => {}
+        .Var { name, .. } => {
+            if !bound.contains(name) && !seen.contains(name) {
+                if outer_locals.contains(name) || outer_captures.contains(name) {
+                    let _ = seen.insert(name.clone())
+                    out.push(name.clone())
+                }
+            }
+        }
+        .List { items, .. } => {
+            for i in 0..items.len() {
+                collect_free_vars(items[i], bound, outer_locals, outer_captures, mut out, mut seen)
+            }
+        }
+        .Unary { arg, .. } => {
+            collect_free_vars(arg, bound, outer_locals, outer_captures, mut out, mut seen)
+        }
+        .Binary { left, right, .. } => {
+            collect_free_vars(left, bound, outer_locals, outer_captures, mut out, mut seen)
+            collect_free_vars(right, bound, outer_locals, outer_captures, mut out, mut seen)
+        }
+        .If { cond, then_br, else_br, .. } => {
+            collect_free_vars(cond, bound, outer_locals, outer_captures, mut out, mut seen)
+            collect_free_vars(then_br, bound, outer_locals, outer_captures, mut out, mut seen)
+            collect_free_vars(else_br, bound, outer_locals, outer_captures, mut out, mut seen)
+        }
+        .Call { args, .. } => {
+            for i in 0..args.len() {
+                collect_free_vars(args[i], bound, outer_locals, outer_captures, mut out, mut seen)
+            }
+        }
+        .CallExpr { callee, args, .. } => {
+            collect_free_vars(callee, bound, outer_locals, outer_captures, mut out, mut seen)
+            for i in 0..args.len() {
+                collect_free_vars(args[i], bound, outer_locals, outer_captures, mut out, mut seen)
+            }
+        }
+        .Lambda { params, body, .. } => {
+            let inner_bound = bound.clone()
+            for i in 0..params.len() {
+                let _ = inner_bound.insert(params[i].clone())
+            }
+            collect_free_vars(body, inner_bound, outer_locals, outer_captures, mut out, mut seen)
+        }
+    }
+}
+
+fn emit_expr(mut code: Vec<Op>, locals: Map<str, u64>, captures: Map<str, u64>, expr: Expr) {
     match expr {
         .Num { value, .. } => code.push(Op.Push { value: Value.Num { value } })
         .Bool { value, .. } => code.push(Op.Push { value: Value.Bool { value } })
+        .Str { value, .. } => code.push(Op.PushStr { text: value.clone() })
+        .List { items, .. } => {
+            for i in 0..items.len() {
+                emit_expr(mut code, locals, captures, items[i])
+            }
+            code.push(Op.MakeList { count: items.len() })
+        }
         .Var { name, .. } => {
             if locals.lookup(name) is .Some(slot) {
                 code.push(Op.LoadLocal { slot })
+            } else if captures.lookup(name) is .Some(slot) {
+                code.push(Op.LoadCapture { slot })
             } else {
                 code.push(Op.LoadGlobal { name: name.clone() })
             }
         }
         .Unary { op, arg, .. } => {
-            emit_expr(mut code, locals, arg)
+            emit_expr(mut code, locals, captures, arg)
             code.push(Op.Unary { op })
         }
         .Binary { op, left, right, .. } => {
-            emit_expr(mut code, locals, left)
-            emit_expr(mut code, locals, right)
+            emit_expr(mut code, locals, captures, left)
+            emit_expr(mut code, locals, captures, right)
             code.push(Op.Binary { op })
         }
         .If { cond, then_br, else_br, .. } => {
-            emit_expr(mut code, locals, cond)
+            emit_expr(mut code, locals, captures, cond)
             let jif_idx = code.len()
             code.push(Op.JumpIfFalse { target: 0 })
 
-            emit_expr(mut code, locals, then_br)
+            emit_expr(mut code, locals, captures, then_br)
             let jmp_idx = code.len()
             code.push(Op.Jump { target: 0 })
 
             let else_start = code.len()
             code[jif_idx] = Op.JumpIfFalse { target: else_start }
 
-            emit_expr(mut code, locals, else_br)
+            emit_expr(mut code, locals, captures, else_br)
             let end_addr = code.len()
             code[jmp_idx] = Op.Jump { target: end_addr }
         }
         .Call { name, args, .. } => {
             for i in 0..args.len() {
-                emit_expr(mut code, locals, args[i])
+                emit_expr(mut code, locals, captures, args[i])
             }
             code.push(Op.Call { name: name.clone(), arity: args.len() })
+        }
+        .CallExpr { callee, args, .. } => {
+            emit_expr(mut code, locals, captures, callee)
+            for i in 0..args.len() {
+                emit_expr(mut code, locals, captures, args[i])
+            }
+            code.push(Op.CallValue { arity: args.len() })
+        }
+        .Lambda { params, body, .. } => {
+            let bound: Set<str> = Set.new()
+            let inner_locals: Map<str, u64> = Map.new()
+            for i in 0..params.len() {
+                let _ = bound.insert(params[i].clone())
+                inner_locals.insert(params[i].clone(), i)
+            }
+
+            let free: Vec<str> = []
+            let seen: Set<str> = Set.new()
+            collect_free_vars(body, bound, locals, captures, mut free, mut seen)
+
+            let inner_captures: Map<str, u64> = Map.new()
+            for i in 0..free.len() {
+                let cap_name = free[i]
+                if locals.lookup(cap_name) is .Some(slot) {
+                    code.push(Op.LoadLocal { slot })
+                } else if captures.lookup(cap_name) is .Some(slot) {
+                    code.push(Op.LoadCapture { slot })
+                }
+                inner_captures.insert(cap_name.clone(), i)
+            }
+
+            let body_code: Vec<Op> = []
+            emit_expr(mut body_code, inner_locals, inner_captures, body)
+            body_code.push(Op.Return)
+            code.push(Op.MakeClosure {
+                name: "lambda"
+                arity: params.len()
+                chunk: Chunk { code: body_code }
+                capture_count: free.len()
+            })
         }
     }
 }
 
 pub fn compile_expr(expr: Expr) -> Chunk {
     let code: Vec<Op> = []
-    emit_expr(mut code, Map.new(), expr)
+    emit_expr(mut code, Map.new(), Map.new(), expr)
     code.push(Op.Return)
     Chunk { code }
 }
@@ -133,7 +248,7 @@ pub fn compile_fn(def: FnDef) -> CompiledFn {
         locals.insert(def.params[i].clone(), i)
     }
     let code: Vec<Op> = []
-    emit_expr(mut code, locals, def.body)
+    emit_expr(mut code, locals, Map.new(), def.body)
     code.push(Op.Return)
     CompiledFn {
         name: def.name.clone()

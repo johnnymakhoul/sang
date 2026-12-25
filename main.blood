@@ -7,22 +7,22 @@ pub enum Step {
 }
 
 fn help_text() -> str {
-    "Sang — prefix language compiler & VM (Lex -> Parse -> Sema -> Opt -> IR -> VM / C)\n  Expressions:  + 2 2, * + 2 3 4, true, false, not == 1 2\n  Conditionals: if <= n 1 n + fib - n 1 fib - n 2   (ops: < > <= >= == != not)\n  Variables:    let x + 2 3   or   = x 42   (built-ins: ans, pi, e, tau)\n  Functions:    defn sq x * x x   or   defn is_even n == % n 2 0\n  Built-ins:    neg, not, abs, sqrt, pow, min, max, sin, cos, tan, ln, log10, floor, ceil, round\n  Commands:     :ast <expr>  :type <expr>  :opt <expr>  :ir <expr|fn>  :emit <expr|fn>  :vars  :fns  :clear  :help  :quit\n"
+    "Sang — prefix language compiler & GC VM (Lex -> Parse -> Sema -> Opt -> IR -> VM / C)\n  Expressions:  + 2 2, \"hello\", [1 2 3], true, false, not == 1 2\n  Conditionals: if <= n 1 n + fib - n 1 fib - n 2   (ops: < > <= >= == != not)\n  Variables:    let x + 2 3   or   = x [1 2 3]   (built-ins: ans, pi, e, tau)\n  Functions:    defn sq x * x x   |   fn x * x x   |   call f x   |   (call f a b)\n  Strings/List: concat, len, cons, head, tail, nth, empty\n  Math:         neg, abs, sqrt, pow, min, max, sin, cos, tan, ln, log10, floor, ceil, round\n  Commands:     :ast  :type  :opt  :ir  :emit  :vars  :fns  :heap  :gc  :clear  :help  :quit\n"
 }
 
 fn format_vars(env: Env) -> str {
     if env.vars.len() == 0 {
-        return "no variables defined (ans: ${env.ans.ty().name()} = ${env.ans.format()})\n"
+        return "no variables defined (ans: ${env.heap.type_of(env.ans).name()} = ${env.heap.format_value(env.ans)})\n"
     }
     let out = ""
     let keys = env.vars.keys_view()
     for i in 0..keys.len() {
         let k = keys[i]
         if env.vars.lookup(k) is .Some(v) {
-            out.push("  $k: ${v.ty().name()} = ${v.format()}\n")
+            out.push("  $k: ${env.heap.type_of(v).name()} = ${env.heap.format_value(v)}\n")
         }
     }
-    out.push("  ans: ${env.ans.ty().name()} = ${env.ans.format()}\n")
+    out.push("  ans: ${env.heap.type_of(env.ans).name()} = ${env.heap.format_value(env.ans)}\n")
     out
 }
 
@@ -63,12 +63,20 @@ pub fn eval_line(mut env: Env, raw: str) -> Step {
     if line == ":fns" {
         return Step.Output { text: format_fns(env) }
     }
+    if line == ":heap" {
+        return Step.Output { text: env.heap.stats() }
+    }
+    if line == ":gc" {
+        let freed = env.gc()
+        return Step.Output { text: "gc: freed $freed object(s) (${env.heap.stats().trim()})\n" }
+    }
     if line == ":clear" {
         env.vars = Map.new()
         env.fns = Map.new()
         env.fn_sigs = Map.new()
         env.compiled_fns = Map.new()
         env.ans = Value.Num { value: 0.0 }
+        let _ = env.gc()
         return Step.Output { text: "cleared\n" }
     }
     if line.starts_with(":ast ") {
@@ -120,7 +128,10 @@ pub fn eval_line(mut env: Env, raw: str) -> Step {
     if line.starts_with(":emit ") {
         let src = line[6..line.len()].trim()
         if env.compiled_fns.get_view(src) is .Some(cfn) {
-            return Step.Output { text: emit_c_function(env, cfn) }
+            let c_fn = emit_c_function(env, cfn) catch {
+                err => return Step.Output { text: format_error(src, err) }
+            }
+            return Step.Output { text: c_fn }
         }
         let stmt = parse_with(src, env.arities()) catch {
             err => return Step.Output { text: format_error(src, err) }
@@ -130,19 +141,27 @@ pub fn eval_line(mut env: Env, raw: str) -> Step {
         }
         let opt = optimize_stmt(stmt)
         match opt {
-            .DefFn { def } => return Step.Output { text: emit_c_function(env, compile_fn(def)) }
+            .DefFn { def } => {
+                let c_fn = emit_c_function(env, compile_fn(def)) catch {
+                    err => return Step.Output { text: format_error(src, err) }
+                }
+                return Step.Output { text: c_fn }
+            }
             _ => {
                 let ret_ty = match checked {
                     .Value { ty } => ty
                     .Fn { sig } => sig.ret
                 }
                 let chunk = compile_stmt_preview(opt)
-                return Step.Output { text: emit_c_program(env, chunk, ret_ty) }
+                let c_prog = emit_c_program(env, chunk, ret_ty) catch {
+                    err => return Step.Output { text: format_error(src, err) }
+                }
+                return Step.Output { text: c_prog }
             }
         }
     }
 
-    // Dragon Book pipeline: Lex + Parse -> Semantic Analysis -> IR -> VM
+    // Dragon Book pipeline: Lex + Parse -> Semantic Analysis -> Opt -> IR -> VM
     let stmt = parse_with(line, env.arities()) catch {
         err => return Step.Output { text: format_error(line, err) }
     }
@@ -153,7 +172,7 @@ pub fn eval_line(mut env: Env, raw: str) -> Step {
         err => return Step.Output { text: format_error(line, err) }
     }
     match outcome {
-        .Val { value } => Step.Output { text: "${value.format()}\n" }
+        .Val { value } => Step.Output { text: "${env.heap.format_value(value)}\n" }
         .Defined { name, arity, ret } => Step.Output { text: "defined $name/$arity -> ${ret.name()}\n" }
     }
 }
@@ -274,8 +293,8 @@ fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Proc
                 return 1
             }
         }
-        if res is .Some(val) {
-            std.sys.Stdio.write_out("${val.format()}\n")?
+        if res is .Some(formatted) {
+            std.sys.Stdio.write_out("$formatted\n")?
         }
         return 0
     }
@@ -426,9 +445,9 @@ test "VM and tree-walker agree on expressions, conditionals, and recursion" {
         let _ = check_stmt(env.symbols(), stmt)?
         match stmt {
             .Eval { expr } => {
-                let vm_val = vm_run(env, compile_expr(expr))?
-                let ast_val = eval_ast(env, expr)?
-                assert vm_val == ast_val
+                let vm_val = vm_run(mut env, compile_expr(expr))?
+                let ast_val = eval_ast(mut env, expr)?
+                assert env.heap.values_eq(vm_val, ast_val)
             }
             _ => assert false
         }
@@ -517,13 +536,68 @@ test "cli driver runs, checks, and emits .sang files via MemFs" {
 
         let src = std.sys.Fs.read_text("fib.sang")?
         assert check_source("fib.sang", src)? == 2
-        assert run_source("fib.sang", src)? == .Some(Value.Num { value: 144.0 })
+        assert run_source("fib.sang", src)? == .Some("144")
 
         let c_code = compile_source_to_c("fib.sang", src)?
         assert c_code.contains("static double sang_fib(double l0)")
         assert c_code.contains("int main(void)")
         assert default_output_path("examples/fib.sang") == "examples/fib"
     }
+}
+
+test "heap-allocated strings, lists, closures, and mark-and-sweep GC" {
+    let env = Env {}
+
+    // Strings & string built-ins.
+    match eval_line(mut env, "concat \"hello \" \"sang\"") {
+        Step.Output { text } => assert text == "\"hello sang\"\n"
+        _ => assert false
+    }
+    assert eval_expr(mut env, "len \"sang\"")? == Value.Num { value: 4.0 }
+    assert eval_expr(mut env, "== concat \"sa\" \"ng\" \"sang\"")? == Value.Bool { value: true }
+
+    // Lists & list built-ins.
+    let _ = eval_expr(mut env, "let xs [10 20 30]")?
+    assert eval_expr(mut env, "len xs")? == Value.Num { value: 3.0 }
+    assert eval_expr(mut env, "head xs")? == Value.Num { value: 10.0 }
+    assert eval_expr(mut env, "nth xs 2")? == Value.Num { value: 30.0 }
+    match eval_line(mut env, "cons 5 tail xs") {
+        Step.Output { text } => assert text == "[5 20 30]\n"
+        _ => assert false
+    }
+
+    // Lexical closures capturing both scalars and heap-allocated strings!
+    let _ = eval_expr(mut env, "defn make_adder n fn x + n x")?
+    let _ = eval_expr(mut env, "let add5 make_adder 5")?
+    assert eval_expr(mut env, "call add5 10")? == Value.Num { value: 15.0 }
+
+    let _ = eval_expr(mut env, "defn greeter prefix fn name concat prefix name")?
+    let _ = eval_expr(mut env, "let hi greeter \"hi, \"")?
+    match eval_line(mut env, "call hi \"blood\"") {
+        Step.Output { text } => assert text == "\"hi, blood\"\n"
+        _ => assert false
+    }
+
+    // Multi-arg closure call via (call f a b).
+    let _ = eval_expr(mut env, "let sum2 fn (a b) + a b")?
+    assert eval_expr(mut env, "(call sum2 19 23)")? == Value.Num { value: 42.0 }
+
+    // Mark-and-sweep GC frees unreachable temporaries while preserving live closure captures!
+    let before_live = env.heap.live_count
+    let freed = env.gc()
+    assert freed > 0
+    assert env.heap.live_count < before_live
+
+    // Captured string inside `hi` MUST still be alive after GC!
+    match eval_line(mut env, "call hi \"gc\"") {
+        Step.Output { text } => assert text == "\"hi, gc\"\n"
+        _ => assert false
+    }
+
+    // Clearing all roots and running GC reclaims everything on the heap.
+    let _ = eval_line(mut env, ":clear")
+    assert env.heap.live_count == 0
+    assert env.heap.free_list.len() == env.heap.slots.len()
 }
 
 test "repl session with :type, :ir, and recursion" {

@@ -1,0 +1,218 @@
+namespace sang
+
+@derive(Copy, Eq, Show)
+pub struct ObjId {
+    pub index: u64
+}
+
+pub enum HeapObj {
+    Str { text: str }
+    List { items: Vec<Value> }
+    Closure { name: str, arity: u64, chunk: Chunk, captures: Vec<Value> }
+}
+
+pub struct HeapSlot {
+    pub alive: bool = false
+    pub marked: bool = false
+    pub obj: Option<HeapObj> = .None
+}
+
+pub struct Heap {
+    pub slots: Vec<HeapSlot> = []
+    pub free_list: Vec<u64> = []
+    pub live_count: u64 = 0
+    pub total_allocs: u64 = 0
+    pub total_freed: u64 = 0
+    pub gc_runs: u64 = 0
+    pub gc_threshold: u64 = 64
+}
+
+pub fn Heap.alloc(mut h: Heap, move obj: HeapObj) -> ObjId {
+    h.live_count += 1
+    h.total_allocs += 1
+
+    if h.free_list.len() > 0 {
+        let idx = h.free_list.pop() catch {
+            NotFound { .. } => 0
+        }
+        h.slots[idx] = HeapSlot { alive: true, marked: false, obj: .Some(move obj) }
+        return ObjId { index: idx }
+    }
+
+    let idx = h.slots.len()
+    h.slots.push(HeapSlot { alive: true, marked: false, obj: .Some(move obj) })
+    ObjId { index: idx }
+}
+
+pub fn Heap.alloc_str(mut h: Heap, move text: str) -> Value {
+    let id = h.alloc(HeapObj.Str { text: move text })
+    Value.Obj { id }
+}
+
+pub fn Heap.alloc_list(mut h: Heap, move items: Vec<Value>) -> Value {
+    let id = h.alloc(HeapObj.List { items: move items })
+    Value.Obj { id }
+}
+
+pub fn Heap.alloc_closure(mut h: Heap, move name: str, arity: u64, move chunk: Chunk, move captures: Vec<Value>) -> Value {
+    let id = h.alloc(HeapObj.Closure { name: move name, arity, chunk: move chunk, captures: move captures })
+    Value.Obj { id }
+}
+
+pub fn Heap.get_view(h: Heap, id: ObjId) -> Option<view HeapObj> {
+    if id.index >= h.slots.len() {
+        return .None
+    }
+    if !h.slots[id.index].alive {
+        return .None
+    }
+    if h.slots[id.index].obj is .Some(obj) {
+        .Some(obj)
+    } else {
+        .None
+    }
+}
+
+pub fn Heap.type_of(h: Heap, v: Value) -> Type {
+    match v {
+        .Num { .. } => .Num
+        .Bool { .. } => .Bool
+        .Obj { id } => {
+            if h.get_view(id) is .Some(obj) {
+                match obj {
+                    .Str { .. } => .Str
+                    .List { .. } => .List
+                    .Closure { .. } => .Fn
+                }
+            } else {
+                .Any
+            }
+        }
+    }
+}
+
+pub fn Heap.format_value(h: Heap, v: Value) -> str {
+    match v {
+        .Num { value } => format_num(value)
+        .Bool { value } => if value { "true" } else { "false" }
+        .Obj { id } => {
+            if h.get_view(id) is .Some(obj) {
+                match obj {
+                    .Str { text } => "\"$text\""
+                    .List { items } => {
+                        let out = "["
+                        for i in 0..items.len() {
+                            if i > 0 { out.push(" ") }
+                            out.push(h.format_value(items[i]))
+                        }
+                        out.push("]")
+                        out
+                    }
+                    .Closure { name, arity, .. } => "<fn $name/$arity>"
+                }
+            } else {
+                "<freed#${id.index}>"
+            }
+        }
+    }
+}
+
+pub fn Heap.values_eq(h: Heap, a: Value, b: Value) -> bool {
+    match (a, b) {
+        (.Num { value: x }, .Num { value: y }) => x == y
+        (.Bool { value: x }, .Bool { value: y }) => x == y
+        (.Obj { id: id1 }, .Obj { id: id2 }) => {
+            if id1 == id2 {
+                return true
+            }
+            if h.get_view(id1) is .Some(o1) && h.get_view(id2) is .Some(o2) {
+                match (o1, o2) {
+                    (.Str { text: s1 }, .Str { text: s2 }) => s1 == s2
+                    (.List { items: l1 }, .List { items: l2 }) => {
+                        if l1.len() != l2.len() {
+                            return false
+                        }
+                        for i in 0..l1.len() {
+                            if !h.values_eq(l1[i], l2[i]) {
+                                return false
+                            }
+                        }
+                        true
+                    }
+                    _ => false
+                }
+            } else {
+                false
+            }
+        }
+        _ => false
+    }
+}
+
+fn mark_id(mut h: Heap, id: ObjId) {
+    if id.index >= h.slots.len() {
+        return
+    }
+    if !h.slots[id.index].alive || h.slots[id.index].marked {
+        return
+    }
+    h.slots[id.index].marked = true
+
+    // Collect child Value references before recursing to avoid borrowing h.slots.
+    let children: Vec<Value> = []
+    if h.slots[id.index].obj is .Some(obj) {
+        match obj {
+            .Str { .. } => {}
+            .List { items } => {
+                for i in 0..items.len() {
+                    children.push(items[i])
+                }
+            }
+            .Closure { captures, .. } => {
+                for i in 0..captures.len() {
+                    children.push(captures[i])
+                }
+            }
+        }
+    }
+    for i in 0..children.len() {
+        if children[i] is .Obj { id: child_id } {
+            mark_id(mut h, child_id)
+        }
+    }
+}
+
+pub fn Heap.collect(mut h: Heap, roots: Vec<Value>) -> u64 {
+    // Phase 1: Mark from root set.
+    for i in 0..roots.len() {
+        if roots[i] is .Obj { id } {
+            mark_id(mut h, id)
+        }
+    }
+
+    // Phase 2: Sweep unmarked live slots back to free_list.
+    let freed: u64 = 0
+    for i in 0..h.slots.len() {
+        if h.slots[i].alive {
+            if h.slots[i].marked {
+                h.slots[i].marked = false
+            } else {
+                h.slots[i].alive = false
+                h.slots[i].obj = .None
+                h.free_list.push(i)
+                h.live_count -= 1
+                h.total_freed += 1
+                freed += 1
+            }
+        }
+    }
+
+    h.gc_runs += 1
+    let next_thresh = h.live_count * 2
+    h.gc_threshold = if next_thresh < 64 { 64 } else { next_thresh }
+    freed
+}
+
+pub fn Heap.stats(h: Heap) -> str {
+    "heap: live=${h.live_count}, slots=${h.slots.len()}, free=${h.free_list.len()}, allocs=${h.total_allocs}, freed=${h.total_freed}, gc_runs=${h.gc_runs}, threshold=${h.gc_threshold}\n"
+}

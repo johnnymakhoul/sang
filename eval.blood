@@ -8,6 +8,7 @@ pub struct Env {
     pub fn_sigs: Map<str, FnSig> = Map.new()
     pub compiled_fns: Map<str, CompiledFn> = Map.new()
     pub ans: Value = Value.Num { value: 0.0 }
+    pub heap: Heap = Heap {}
 }
 
 pub fn Env.arities(env: Env) -> Map<str, u64> {
@@ -28,14 +29,26 @@ pub fn Env.symbols(env: Env) -> SymTable {
     for i in 0..keys.len() {
         let k = keys[i]
         if env.vars.lookup(k) is .Some(v) {
-            var_tys.insert(k.clone(), v.ty())
+            var_tys.insert(k.clone(), env.heap.type_of(v))
         }
     }
     SymTable {
         vars: var_tys
         fns: env.fn_sigs.clone()
-        ans_ty: env.ans.ty()
+        ans_ty: env.heap.type_of(env.ans)
     }
+}
+
+pub fn Env.gc(mut env: Env) -> u64 {
+    let roots: Vec<Value> = []
+    let keys = env.vars.keys_view()
+    for i in 0..keys.len() {
+        if env.vars.lookup(keys[i]) is .Some(v) {
+            roots.push(v)
+        }
+    }
+    roots.push(env.ans)
+    env.heap.collect(roots)
 }
 
 priv fn lookup_var(env: Env, name: str, span: Span) -> Value fails { EvalError } {
@@ -58,18 +71,44 @@ priv fn lookup_var(env: Env, name: str, span: Span) -> Value fails { EvalError }
 priv fn expect_num(v: Value, span: Span) -> f64 fails { EvalError } {
     match v {
         .Num { value } => value
-        .Bool { .. } => fail EvalError { msg: "expected Num, got Bool", span: .Some(span) }
+        _ => fail EvalError { msg: "expected Num", span: .Some(span) }
     }
 }
 
 priv fn expect_bool(v: Value, span: Span) -> bool fails { EvalError } {
     match v {
         .Bool { value } => value
-        .Num { .. } => fail EvalError { msg: "expected Bool, got Num", span: .Some(span) }
+        _ => fail EvalError { msg: "expected Bool", span: .Some(span) }
     }
 }
 
-priv fn eval_builtin(name: str, args: Vec<Value>, span: Span) -> Value fails { EvalError } {
+fn expect_str(h: Heap, v: Value, span: Span) -> str fails { EvalError } {
+    let .Obj { id } = v else {
+        fail EvalError { msg: "expected Str", span: .Some(span) }
+    }
+    let .Some(obj) = h.get_view(id) else {
+        fail EvalError { msg: "dangling Str reference", span: .Some(span) }
+    }
+    match obj {
+        .Str { text } => text.clone()
+        _ => fail EvalError { msg: "expected Str", span: .Some(span) }
+    }
+}
+
+fn expect_list(h: Heap, v: Value, span: Span) -> Vec<Value> fails { EvalError } {
+    let .Obj { id } = v else {
+        fail EvalError { msg: "expected List", span: .Some(span) }
+    }
+    let .Some(obj) = h.get_view(id) else {
+        fail EvalError { msg: "dangling List reference", span: .Some(span) }
+    }
+    match obj {
+        .List { items } => items.clone()
+        _ => fail EvalError { msg: "expected List", span: .Some(span) }
+    }
+}
+
+priv fn eval_builtin(mut heap: Heap, name: str, args: Vec<Value>, span: Span) -> Value fails { EvalError } {
     if name == "abs" {
         let x = expect_num(args[0], span)?
         Value.Num { value: std.f64.abs(x) }
@@ -109,12 +148,67 @@ priv fn eval_builtin(name: str, args: Vec<Value>, span: Span) -> Value fails { E
         let a = expect_num(args[0], span)?
         let b = expect_num(args[1], span)?
         Value.Num { value: std.f64.max(a, b) }
+    } else if name == "concat" {
+        let a = expect_str(heap, args[0], span)?
+        let b = expect_str(heap, args[1], span)?
+        let out = a
+        out.push(b)
+        heap.alloc_str(move out)
+    } else if name == "len" {
+        let .Obj { id } = args[0] else {
+            fail EvalError { msg: "'len' expects Str or List", span: .Some(span) }
+        }
+        let .Some(obj) = heap.get_view(id) else {
+            fail EvalError { msg: "dangling object reference", span: .Some(span) }
+        }
+        match obj {
+            .Str { text } => Value.Num { value: text.len().to_f64() }
+            .List { items } => Value.Num { value: items.len().to_f64() }
+            _ => fail EvalError { msg: "'len' expects Str or List", span: .Some(span) }
+        }
+    } else if name == "cons" {
+        let tail = expect_list(heap, args[1], span)?
+        let out: Vec<Value> = [args[0]]
+        for i in 0..tail.len() {
+            out.push(tail[i])
+        }
+        heap.alloc_list(move out)
+    } else if name == "head" {
+        let items = expect_list(heap, args[0], span)?
+        if items.len() == 0 {
+            fail EvalError { msg: "head of empty list", span: .Some(span) }
+        }
+        items[0]
+    } else if name == "tail" {
+        let items = expect_list(heap, args[0], span)?
+        if items.len() == 0 {
+            fail EvalError { msg: "tail of empty list", span: .Some(span) }
+        }
+        let rest: Vec<Value> = []
+        for i in 1..items.len() {
+            rest.push(items[i])
+        }
+        heap.alloc_list(move rest)
+    } else if name == "nth" {
+        let items = expect_list(heap, args[0], span)?
+        let idx_f = expect_num(args[1], span)?
+        if idx_f < 0.0 || idx_f != std.f64.trunc(idx_f) {
+            fail EvalError { msg: "list index must be a non-negative integer", span: .Some(span) }
+        }
+        let idx = idx_f.to_u64()
+        if idx >= items.len() {
+            fail EvalError { msg: "list index $idx out of bounds (len ${items.len()})", span: .Some(span) }
+        }
+        items[idx]
+    } else if name == "empty" {
+        let items = expect_list(heap, args[0], span)?
+        Value.Bool { value: items.len() == 0 }
     } else {
         fail EvalError { msg: "unknown function '$name'", span: .Some(span) }
     }
 }
 
-priv fn eval_ast_depth(env: Env, expr: Expr, depth: u64) -> Value fails { EvalError } {
+priv fn eval_ast_depth(mut env: Env, expr: Expr, depth: u64) -> Value fails { EvalError } {
     if depth > MAX_CALL_DEPTH {
         fail EvalError { msg: "recursion depth limit exceeded", span: .Some(expr.span()) }
     }
@@ -122,17 +216,25 @@ priv fn eval_ast_depth(env: Env, expr: Expr, depth: u64) -> Value fails { EvalEr
     match expr {
         .Num { value, .. } => Value.Num { value }
         .Bool { value, .. } => Value.Bool { value }
+        .Str { value, .. } => env.heap.alloc_str(value.clone())
+        .List { items, .. } => {
+            let vals: Vec<Value> = []
+            for i in 0..items.len() {
+                vals.push(eval_ast_depth(mut env, items[i], depth)?)
+            }
+            env.heap.alloc_list(move vals)
+        }
         .Var { name, span } => lookup_var(env, name, span)?
         .Unary { op, arg, .. } => {
-            let v = eval_ast_depth(env, arg, depth)?
+            let v = eval_ast_depth(mut env, arg, depth)?
             match op {
                 .Neg => Value.Num { value: 0.0 - expect_num(v, arg.span())? }
                 .Not => Value.Bool { value: !expect_bool(v, arg.span())? }
             }
         }
         .Binary { op, left, right, .. } => {
-            let lv = eval_ast_depth(env, left, depth)?
-            let rv = eval_ast_depth(env, right, depth)?
+            let lv = eval_ast_depth(mut env, left, depth)?
+            let rv = eval_ast_depth(mut env, right, depth)?
             match op {
                 .Add => Value.Num { value: expect_num(lv, left.span())? + expect_num(rv, right.span())? }
                 .Sub => Value.Num { value: expect_num(lv, left.span())? - expect_num(rv, right.span())? }
@@ -154,45 +256,49 @@ priv fn eval_ast_depth(env: Env, expr: Expr, depth: u64) -> Value fails { EvalEr
                 .Gt => Value.Bool { value: expect_num(lv, left.span())? > expect_num(rv, right.span())? }
                 .Le => Value.Bool { value: expect_num(lv, left.span())? <= expect_num(rv, right.span())? }
                 .Ge => Value.Bool { value: expect_num(lv, left.span())? >= expect_num(rv, right.span())? }
-                .Eq => Value.Bool { value: lv == rv }
-                .Ne => Value.Bool { value: lv != rv }
+                .Eq => Value.Bool { value: env.heap.values_eq(lv, rv) }
+                .Ne => Value.Bool { value: !env.heap.values_eq(lv, rv) }
             }
         }
         .If { cond, then_br, else_br, .. } => {
-            let c = expect_bool(eval_ast_depth(env, cond, depth)?, cond.span())?
+            let c = expect_bool(eval_ast_depth(mut env, cond, depth)?, cond.span())?
             if c {
-                eval_ast_depth(env, then_br, depth)?
+                eval_ast_depth(mut env, then_br, depth)?
             } else {
-                eval_ast_depth(env, else_br, depth)?
+                eval_ast_depth(mut env, else_br, depth)?
             }
         }
         .Call { name, args, span } => {
             let vals: Vec<Value> = []
             for i in 0..args.len() {
-                vals.push(eval_ast_depth(env, args[i], depth)?)
+                vals.push(eval_ast_depth(mut env, args[i], depth)?)
             }
-            if env.fns.get_view(name) is .Some(def) {
-                let call_vars = env.vars.clone()
+            if env.fns.get_cloned(name) is .Some(def) {
+                let saved = env.vars.clone()
                 for i in 0..def.params.len() {
-                    call_vars.insert(def.params[i].clone(), vals[i])
+                    env.vars.insert(def.params[i].clone(), vals[i])
                 }
-                let call_env = Env {
-                    vars: call_vars
-                    fns: env.fns.clone()
-                    fn_sigs: env.fn_sigs.clone()
-                    compiled_fns: env.compiled_fns.clone()
-                    ans: env.ans
+                let res = eval_ast_depth(mut env, def.body, depth + 1) catch {
+                    err => {
+                        env.vars = saved
+                        fail err
+                    }
                 }
-                eval_ast_depth(call_env, def.body, depth + 1)?
+                env.vars = saved
+                res
             } else {
-                eval_builtin(name, vals, span)?
+                eval_builtin(mut env.heap, name, vals, span)?
             }
+        }
+        .Lambda { .. } | .CallExpr { .. } => {
+            let chunk = compile_expr(expr)
+            vm_run(mut env, chunk)?
         }
     }
 }
 
-priv fn eval_ast(env: Env, expr: Expr) -> Value fails { EvalError } {
-    eval_ast_depth(env, expr, 0)?
+priv fn eval_ast(mut env: Env, expr: Expr) -> Value fails { EvalError } {
+    eval_ast_depth(mut env, expr, 0)?
 }
 
 pub enum EvalOutcome {
@@ -205,13 +311,13 @@ pub fn eval_stmt(mut env: Env, stmt: Stmt, checked: CheckedStmt) -> EvalOutcome 
     match opt {
         .Eval { expr } => {
             let chunk = compile_expr(expr)
-            let val = vm_run(env, chunk)?
+            let val = vm_run(mut env, chunk)?
             env.ans = val
             EvalOutcome.Val { value: val }
         }
         .Assign { name, expr } => {
             let chunk = compile_expr(expr)
-            let val = vm_run(env, chunk)?
+            let val = vm_run(mut env, chunk)?
             env.vars.insert(name.clone(), val)
             env.ans = val
             EvalOutcome.Val { value: val }

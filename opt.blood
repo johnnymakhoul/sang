@@ -2,14 +2,22 @@ namespace sang
 
 fn is_pure(expr: Expr) -> bool {
     match expr {
-        .Num { .. } | .Bool { .. } | .Var { .. } => true
+        .Num { .. } | .Bool { .. } | .Str { .. } | .Var { .. } | .Lambda { .. } => true
+        .List { items, .. } => {
+            for i in 0..items.len() {
+                if !is_pure(items[i]) {
+                    return false
+                }
+            }
+            true
+        }
         .Unary { arg, .. } => is_pure(arg)
         .Binary { op, left, right, .. } => match op {
             .Div | .Mod => false
             _ => is_pure(left) && is_pure(right)
         }
         .If { cond, then_br, else_br, .. } => is_pure(cond) && is_pure(then_br) && is_pure(else_br)
-        .Call { .. } => false
+        .Call { .. } | .CallExpr { .. } => false
     }
 }
 
@@ -32,6 +40,11 @@ fn fold_binary(op: BinOp, move left: Expr, move right: Expr, span: Span) -> Expr
             _ => {}
         }
         (.Bool { value: a, .. }, .Bool { value: b, .. }) => match op {
+            .Eq => return Expr.Bool { value: a == b, span }
+            .Ne => return Expr.Bool { value: a != b, span }
+            _ => {}
+        }
+        (.Str { value: a, .. }, .Str { value: b, .. }) => match op {
             .Eq => return Expr.Bool { value: a == b, span }
             .Ne => return Expr.Bool { value: a != b, span }
             _ => {}
@@ -94,7 +107,25 @@ pub fn optimize_expr(move expr: Expr) -> Expr {
     match move expr {
         .Num { value, span } => Expr.Num { value, span }
         .Bool { value, span } => Expr.Bool { value, span }
+        .Str { value, span } => Expr.Str { value, span }
         .Var { name, span } => Expr.Var { name, span }
+        .List { items, span } => {
+            let opt_items: Vec<Expr> = []
+            for i in 0..items.len() {
+                opt_items.push(optimize_expr(items[i].clone()))
+            }
+            Expr.List { items: opt_items, span }
+        }
+        .Lambda { params, param_spans, body, span } => {
+            Expr.Lambda { params, param_spans, body: optimize_expr(move body), span }
+        }
+        .CallExpr { callee, args, span } => {
+            let opt_args: Vec<Expr> = []
+            for i in 0..args.len() {
+                opt_args.push(optimize_expr(args[i].clone()))
+            }
+            Expr.CallExpr { callee: optimize_expr(move callee), args: opt_args, span }
+        }
         .Unary { op, arg, span } => {
             let opt_arg = optimize_expr(move arg)
             match op {
@@ -131,23 +162,25 @@ pub fn optimize_expr(move expr: Expr) -> Expr {
         .Call { name, args, span } => {
             let opt_args: Vec<Expr> = []
             let const_vals: Vec<Value> = []
-            let all_const = true
+            let all_num = true
             for i in 0..args.len() {
                 let oa = optimize_expr(args[i].clone())
                 if oa is .Num { value, .. } {
                     const_vals.push(Value.Num { value })
                 } else {
-                    all_const = false
+                    all_num = false
                 }
                 opt_args.push(oa)
             }
-            if all_const && builtin_arity(name) is .Some(arity) && const_vals.len() == arity {
-                let folded = eval_builtin(name, const_vals, span) catch {
+            if all_num && builtin_arity(name) is .Some(arity) && const_vals.len() == arity {
+                let scratch = Heap {}
+                let folded = eval_builtin(mut scratch, name, const_vals, span) catch {
                     EvalError { .. } => return Expr.Call { name, args: opt_args, span }
                 }
                 match folded {
                     .Num { value } => return Expr.Num { value, span }
                     .Bool { value } => return Expr.Bool { value, span }
+                    .Obj { .. } => {}
                 }
             }
             Expr.Call { name, args: opt_args, span }
