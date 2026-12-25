@@ -1,4 +1,4 @@
-namespace repl
+namespace sang
 
 pub enum Step {
     Output { text: str }
@@ -7,7 +7,7 @@ pub enum Step {
 }
 
 fn help_text() -> str {
-    "Blood Prefix REPL (Lex -> Parse -> Sema -> Eval)\n  Expressions:  + 2 2, * + 2 3 4, true, false, not == 1 2\n  Conditionals: if <= n 1 n + fib - n 1 fib - n 2   (ops: < > <= >= == != not)\n  Variables:    let x + 2 3   or   = x 42   (built-ins: ans, pi, e, tau)\n  Functions:    defn sq x * x x   or   defn is_even n == % n 2 0\n  Built-ins:    neg, not, abs, sqrt, pow, min, max, sin, cos, tan, ln, log10, floor, ceil, round\n  Commands:     :ast <expr>  :type <expr>  :vars  :fns  :clear  :help  :quit\n"
+    "Sang — prefix language interpreter (Lex -> Parse -> Sema -> IR -> VM)\n  Expressions:  + 2 2, * + 2 3 4, true, false, not == 1 2\n  Conditionals: if <= n 1 n + fib - n 1 fib - n 2   (ops: < > <= >= == != not)\n  Variables:    let x + 2 3   or   = x 42   (built-ins: ans, pi, e, tau)\n  Functions:    defn sq x * x x   or   defn is_even n == % n 2 0\n  Built-ins:    neg, not, abs, sqrt, pow, min, max, sin, cos, tan, ln, log10, floor, ceil, round\n  Commands:     :ast <expr>  :type <expr>  :ir <expr|fn>  :vars  :fns  :clear  :help  :quit\n"
 }
 
 fn format_vars(env: Env) -> str {
@@ -67,6 +67,7 @@ pub fn eval_line(mut env: Env, raw: str) -> Step {
         env.vars = Map.new()
         env.fns = Map.new()
         env.fn_sigs = Map.new()
+        env.compiled_fns = Map.new()
         env.ans = Value.Num { value: 0.0 }
         return Step.Output { text: "cleared\n" }
     }
@@ -91,8 +92,22 @@ pub fn eval_line(mut env: Env, raw: str) -> Step {
         }
         return Step.Output { text: "$desc\n" }
     }
+    if line.starts_with(":ir ") {
+        let src = line[4..line.len()].trim()
+        if env.compiled_fns.get_view(src) is .Some(cfn) {
+            return Step.Output { text: cfn.chunk.disassemble() }
+        }
+        let stmt = parse_with(src, env.arities()) catch {
+            err => return Step.Output { text: format_error(src, err) }
+        }
+        let _ = check_stmt(env.symbols(), stmt) catch {
+            err => return Step.Output { text: format_error(src, err) }
+        }
+        let chunk = compile_stmt_preview(stmt)
+        return Step.Output { text: chunk.disassemble() }
+    }
 
-    // Dragon Book pipeline: Lex + Parse -> Semantic Analysis -> Evaluate
+    // Dragon Book pipeline: Lex + Parse -> Semantic Analysis -> IR -> VM
     let stmt = parse_with(line, env.arities()) catch {
         err => return Step.Output { text: format_error(line, err) }
     }
@@ -167,7 +182,7 @@ fn read_line(mut r: LineReader) -> Option<str> needs { std.sys.Stdio } fails { s
 pub fn run_repl() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let interactive = std.sys.Stdio.is_tty(0)
     if interactive {
-        std.sys.Stdio.write_out("Blood Prefix REPL (Lex -> Parse -> Sema -> Eval; :help, :quit)\n")?
+        std.sys.Stdio.write_out("Sang v0.1.0 (e.g. + 2 2; :ir <expr>, :help, :quit)\n")?
     }
 
     let env = Env {}
@@ -175,7 +190,7 @@ pub fn run_repl() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed
 
     loop {
         if interactive {
-            std.sys.Stdio.write_out("> ")?
+            std.sys.Stdio.write_out("sang> ")?
         }
         let .Some(line) = read_line(mut reader)? else {
             if interactive {
@@ -216,7 +231,6 @@ test "parse builds expected AST with spans" {
 test "semantic analysis catches scope and type errors before execution" {
     let env = Env {}
 
-    // Undefined variable inside defn is rejected immediately on definition.
     match eval_line(mut env, "defn broken n if == n 0 1 + n typo") {
         Step.Output { text } => {
             assert text.contains("undefined variable 'typo'")
@@ -226,13 +240,11 @@ test "semantic analysis catches scope and type errors before execution" {
     }
     assert !env.fns.contains("broken")
 
-    // Duplicate parameter names rejected.
     match eval_line(mut env, "defn dup (x x) + x x") {
         Step.Output { text } => assert text.contains("duplicate parameter 'x'")
         _ => assert false
     }
 
-    // Type errors rejected statically.
     match eval_line(mut env, "+ true 1") {
         Step.Output { text } => {
             assert text.contains("expected Num, got Bool")
@@ -254,28 +266,70 @@ test "semantic analysis catches scope and type errors before execution" {
     }
 }
 
-test "typed booleans, conditionals, and recursive functions" {
+test "VM and tree-walker agree on expressions, conditionals, and recursion" {
     let env = Env {}
-    assert eval_expr(mut env, "< 2 3")? == Value.Bool { value: true }
-    assert eval_expr(mut env, "not == 2 3")? == Value.Bool { value: true }
-    assert eval_expr(mut env, "if < 1 2 42 / 1 0")? == Value.Num { value: 42.0 }
-
     let _ = eval_expr(mut env, "defn is_even n == % n 2 0")?
-    assert eval_expr(mut env, "is_even 4")? == Value.Bool { value: true }
-    assert eval_expr(mut env, "is_even 5")? == Value.Bool { value: false }
-
     let _ = eval_expr(mut env, "defn fib n if <= n 1 n + fib - n 1 fib - n 2")?
-    assert eval_expr(mut env, "fib 10")? == Value.Num { value: 55.0 }
+    let _ = eval_expr(mut env, "let x 7")?
+
+    let cases: Vec<str> = [
+        "+ 2 2"
+        "* + 2 3 4"
+        "^ 2 ^ 3 2"
+        "if < 1 2 42 / 1 0"
+        "if > x 10 neg x * x 2"
+        "is_even 4"
+        "is_even 5"
+        "fib 10"
+        "+ sqrt 16 max 3 9"
+    ]
+    for i in 0..cases.len() {
+        let stmt = parse_with(cases[i], env.arities())?
+        let _ = check_stmt(env.symbols(), stmt)?
+        match stmt {
+            .Eval { expr } => {
+                let vm_val = vm_run(env, compile_expr(expr))?
+                let ast_val = eval_ast(env, expr)?
+                assert vm_val == ast_val
+            }
+            _ => assert false
+        }
+    }
 }
 
-test "repl session with :type, :fns, and spanned errors" {
+test "IR disassembly and :ir command" {
+    let env = Env {}
+    match eval_line(mut env, ":ir * + 2 3 4") {
+        Step.Output { text } => {
+            assert text.contains("0000  PUSH 2\n")
+            assert text.contains("0001  PUSH 3\n")
+            assert text.contains("0002  ADD\n")
+            assert text.contains("0003  PUSH 4\n")
+            assert text.contains("0004  MUL\n")
+            assert text.contains("0005  RETURN\n")
+        }
+        _ => assert false
+    }
+
+    let _ = eval_expr(mut env, "defn sq x * x x")?
+    match eval_line(mut env, ":ir sq") {
+        Step.Output { text } => {
+            assert text.contains("LOAD_LOCAL 0\n")
+            assert text.contains("MUL\n")
+        }
+        _ => assert false
+    }
+}
+
+test "repl session with :type, :ir, and recursion" {
     provide { std.sys.Stdio.Capture } {
-        std.sys.Stdio.Capture.feed_text(":type + 2 2\n:type < 2 3\ndefn is_even n == % n 2 0\nis_even 8\n:fns\n:quit\n")
+        std.sys.Stdio.Capture.feed_text(":type < 2 3\ndefn fib n if <= n 1 n + fib - n 1 fib - n 2\nfib 10\n:ir fib\n:quit\n")
         run_repl()?
         let out = std.sys.Stdio.Capture.stdout_text()?
-        assert out.contains("Num\n")
         assert out.contains("Bool\n")
-        assert out.contains("defined is_even/1 -> Bool\n")
-        assert out.contains("true\n")
+        assert out.contains("defined fib/1 -> Num\n")
+        assert out.contains("55\n")
+        assert out.contains("JUMP_IF_FALSE")
+        assert out.contains("CALL fib/1")
     }
 }

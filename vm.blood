@@ -1,0 +1,109 @@
+namespace sang
+
+fn pop_val(mut stack: Vec<Value>) -> Value fails { EvalError } {
+    stack.pop() catch {
+        NotFound { .. } => fail EvalError { msg: "vm stack underflow" }
+    }
+}
+
+fn vm_run_depth(env: Env, chunk: Chunk, locals: Vec<Value>, depth: u64) -> Value fails { EvalError } {
+    if depth > MAX_CALL_DEPTH {
+        fail EvalError { msg: "recursion depth limit exceeded" }
+    }
+
+    let stack: Vec<Value> = []
+    let ip: u64 = 0
+    let len = chunk.code.len()
+
+    while ip < len {
+        let op = chunk.code[ip].clone()
+        ip += 1
+
+        match op {
+            .Push { value } => stack.push(value)
+            .LoadLocal { slot } => {
+                if slot >= locals.len() {
+                    fail EvalError { msg: "invalid local slot $slot" }
+                }
+                stack.push(locals[slot])
+            }
+            .LoadGlobal { name } => {
+                stack.push(lookup_var(env, name, Span {})?)
+            }
+            .Unary { op: uop } => {
+                let v = pop_val(mut stack)?
+                let out = match uop {
+                    .Neg => Value.Num { value: 0.0 - expect_num(v, Span {})? }
+                    .Not => Value.Bool { value: !expect_bool(v, Span {})? }
+                }
+                stack.push(out)
+            }
+            .Binary { op: bop } => {
+                let rv = pop_val(mut stack)?
+                let lv = pop_val(mut stack)?
+                let out = match bop {
+                    .Add => Value.Num { value: expect_num(lv, Span {})? + expect_num(rv, Span {})? }
+                    .Sub => Value.Num { value: expect_num(lv, Span {})? - expect_num(rv, Span {})? }
+                    .Mul => Value.Num { value: expect_num(lv, Span {})? * expect_num(rv, Span {})? }
+                    .Div => {
+                        let a = expect_num(lv, Span {})?
+                        let b = expect_num(rv, Span {})?
+                        if b == 0.0 { fail EvalError { msg: "division by zero" } }
+                        Value.Num { value: a / b }
+                    }
+                    .Mod => {
+                        let a = expect_num(lv, Span {})?
+                        let b = expect_num(rv, Span {})?
+                        if b == 0.0 { fail EvalError { msg: "modulo by zero" } }
+                        Value.Num { value: a % b }
+                    }
+                    .Pow => Value.Num { value: std.f64.pow(expect_num(lv, Span {})?, expect_num(rv, Span {})?) }
+                    .Lt => Value.Bool { value: expect_num(lv, Span {})? < expect_num(rv, Span {})? }
+                    .Gt => Value.Bool { value: expect_num(lv, Span {})? > expect_num(rv, Span {})? }
+                    .Le => Value.Bool { value: expect_num(lv, Span {})? <= expect_num(rv, Span {})? }
+                    .Ge => Value.Bool { value: expect_num(lv, Span {})? >= expect_num(rv, Span {})? }
+                    .Eq => Value.Bool { value: lv == rv }
+                    .Ne => Value.Bool { value: lv != rv }
+                }
+                stack.push(out)
+            }
+            .JumpIfFalse { target } => {
+                let cond = expect_bool(pop_val(mut stack)?, Span {})?
+                if !cond {
+                    ip = target
+                }
+            }
+            .Jump { target } => {
+                ip = target
+            }
+            .Call { name, arity } => {
+                if stack.len() < arity {
+                    fail EvalError { msg: "vm stack underflow calling '$name'" }
+                }
+                let base = stack.len() - arity
+                let args: Vec<Value> = []
+                for i in base..stack.len() {
+                    args.push(stack[i])
+                }
+                for _i in 0..arity {
+                    let _ = pop_val(mut stack)?
+                }
+                let res = if env.compiled_fns.get_view(name) is .Some(cfn) {
+                    vm_run_depth(env, cfn.chunk, args, depth + 1)?
+                } else {
+                    eval_builtin(name, args, Span {})?
+                }
+                stack.push(res)
+            }
+            .Return => {
+                return pop_val(mut stack)?
+            }
+        }
+    }
+
+    pop_val(mut stack)?
+}
+
+pub fn vm_run(env: Env, chunk: Chunk) -> Value fails { EvalError } {
+    vm_run_depth(env, chunk, [], 0)?
+}

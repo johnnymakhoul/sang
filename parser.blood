@@ -1,4 +1,4 @@
-namespace repl
+namespace sang
 
 pub enum Token {
     Num { value: f64 }

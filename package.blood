@@ -1,5 +1,5 @@
 Package {
-    name: "repl"
+    name: "sang"
     version: "0.1.0"
-    entry: "repl.main"
+    entry: "sang.main"
 }

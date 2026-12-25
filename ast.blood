@@ -1,4 +1,4 @@
-namespace repl
+namespace sang
 
 @derive(Copy, Eq, Show)
 pub struct Span {

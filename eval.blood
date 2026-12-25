@@ -1,4 +1,4 @@
-namespace repl
+namespace sang
 
 const MAX_CALL_DEPTH: u64 = 256
 
@@ -6,6 +6,7 @@ pub struct Env {
     pub vars: Map<str, Value> = Map.new()
     pub fns: Map<str, FnDef> = Map.new()
     pub fn_sigs: Map<str, FnSig> = Map.new()
+    pub compiled_fns: Map<str, CompiledFn> = Map.new()
     pub ans: Value = Value.Num { value: 0.0 }
 }
 
@@ -37,7 +38,7 @@ pub fn Env.symbols(env: Env) -> SymTable {
     }
 }
 
-fn lookup_var(env: Env, name: str, span: Span) -> Value fails { EvalError } {
+priv fn lookup_var(env: Env, name: str, span: Span) -> Value fails { EvalError } {
     if env.vars.lookup(name) is .Some(v) {
         return v
     }
@@ -54,21 +55,21 @@ fn lookup_var(env: Env, name: str, span: Span) -> Value fails { EvalError } {
     }
 }
 
-fn expect_num(v: Value, span: Span) -> f64 fails { EvalError } {
+priv fn expect_num(v: Value, span: Span) -> f64 fails { EvalError } {
     match v {
         .Num { value } => value
         .Bool { .. } => fail EvalError { msg: "expected Num, got Bool", span: .Some(span) }
     }
 }
 
-fn expect_bool(v: Value, span: Span) -> bool fails { EvalError } {
+priv fn expect_bool(v: Value, span: Span) -> bool fails { EvalError } {
     match v {
         .Bool { value } => value
         .Num { .. } => fail EvalError { msg: "expected Bool, got Num", span: .Some(span) }
     }
 }
 
-fn eval_builtin(name: str, args: Vec<Value>, span: Span) -> Value fails { EvalError } {
+priv fn eval_builtin(name: str, args: Vec<Value>, span: Span) -> Value fails { EvalError } {
     if name == "abs" {
         let x = expect_num(args[0], span)?
         Value.Num { value: std.f64.abs(x) }
@@ -113,7 +114,7 @@ fn eval_builtin(name: str, args: Vec<Value>, span: Span) -> Value fails { EvalEr
     }
 }
 
-fn eval_ast_depth(env: Env, expr: Expr, depth: u64) -> Value fails { EvalError } {
+priv fn eval_ast_depth(env: Env, expr: Expr, depth: u64) -> Value fails { EvalError } {
     if depth > MAX_CALL_DEPTH {
         fail EvalError { msg: "recursion depth limit exceeded", span: .Some(expr.span()) }
     }
@@ -179,6 +180,7 @@ fn eval_ast_depth(env: Env, expr: Expr, depth: u64) -> Value fails { EvalError }
                     vars: call_vars
                     fns: env.fns.clone()
                     fn_sigs: env.fn_sigs.clone()
+                    compiled_fns: env.compiled_fns.clone()
                     ans: env.ans
                 }
                 eval_ast_depth(call_env, def.body, depth + 1)?
@@ -189,7 +191,7 @@ fn eval_ast_depth(env: Env, expr: Expr, depth: u64) -> Value fails { EvalError }
     }
 }
 
-pub fn eval_ast(env: Env, expr: Expr) -> Value fails { EvalError } {
+priv fn eval_ast(env: Env, expr: Expr) -> Value fails { EvalError } {
     eval_ast_depth(env, expr, 0)?
 }
 
@@ -201,12 +203,14 @@ pub enum EvalOutcome {
 pub fn eval_stmt(mut env: Env, stmt: Stmt, checked: CheckedStmt) -> EvalOutcome fails { EvalError } {
     match stmt {
         .Eval { expr } => {
-            let val = eval_ast(env, expr)?
+            let chunk = compile_expr(expr)
+            let val = vm_run(env, chunk)?
             env.ans = val
             EvalOutcome.Val { value: val }
         }
         .Assign { name, expr } => {
-            let val = eval_ast(env, expr)?
+            let chunk = compile_expr(expr)
+            let val = vm_run(env, chunk)?
             env.vars.insert(name.clone(), val)
             env.ans = val
             EvalOutcome.Val { value: val }
@@ -219,8 +223,10 @@ pub fn eval_stmt(mut env: Env, stmt: Stmt, checked: CheckedStmt) -> EvalOutcome 
                 .Value { ty } => FnSig { params: [], ret: ty }
             }
             let ret = sig.ret
+            let compiled = compile_fn(def)
             env.fns.insert(name.clone(), def.clone())
             env.fn_sigs.insert(name.clone(), sig)
+            env.compiled_fns.insert(name.clone(), compiled)
             EvalOutcome.Defined { name, arity, ret }
         }
     }

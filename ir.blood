@@ -1,0 +1,151 @@
+namespace sang
+
+@derive(Eq)
+pub enum Op {
+    Push { value: Value }
+    LoadLocal { slot: u64 }
+    LoadGlobal { name: str }
+    Unary { op: UnaryOp }
+    Binary { op: BinOp }
+    JumpIfFalse { target: u64 }
+    Jump { target: u64 }
+    Call { name: str, arity: u64 }
+    Return
+}
+
+@derive(Eq)
+pub struct Chunk {
+    pub code: Vec<Op> = []
+}
+
+@derive(Eq)
+pub struct CompiledFn {
+    pub name: str
+    pub arity: u64
+    pub chunk: Chunk
+}
+
+fn format_addr(addr: u64) -> str {
+    if addr < 10 {
+        "000$addr"
+    } else if addr < 100 {
+        "00$addr"
+    } else if addr < 1000 {
+        "0$addr"
+    } else {
+        "$addr"
+    }
+}
+
+pub fn Op.format(op: Op) -> str {
+    match op {
+        .Push { value } => "PUSH ${value.format()}"
+        .LoadLocal { slot } => "LOAD_LOCAL $slot"
+        .LoadGlobal { name } => "LOAD_GLOBAL $name"
+        .Unary { op: uop } => match uop {
+            .Neg => "NEG"
+            .Not => "NOT"
+        }
+        .Binary { op: bop } => match bop {
+            .Add => "ADD"
+            .Sub => "SUB"
+            .Mul => "MUL"
+            .Div => "DIV"
+            .Mod => "MOD"
+            .Pow => "POW"
+            .Lt => "LT"
+            .Gt => "GT"
+            .Le => "LE"
+            .Ge => "GE"
+            .Eq => "EQ"
+            .Ne => "NE"
+        }
+        .JumpIfFalse { target } => "JUMP_IF_FALSE ${format_addr(target)}"
+        .Jump { target } => "JUMP ${format_addr(target)}"
+        .Call { name, arity } => "CALL $name/$arity"
+        .Return => "RETURN"
+    }
+}
+
+pub fn Chunk.disassemble(chunk: Chunk) -> str {
+    let out = ""
+    for i in 0..chunk.code.len() {
+        out.push("${format_addr(i)}  ${chunk.code[i].format()}\n")
+    }
+    out
+}
+
+fn emit_expr(mut code: Vec<Op>, locals: Map<str, u64>, expr: Expr) {
+    match expr {
+        .Num { value, .. } => code.push(Op.Push { value: Value.Num { value } })
+        .Bool { value, .. } => code.push(Op.Push { value: Value.Bool { value } })
+        .Var { name, .. } => {
+            if locals.lookup(name) is .Some(slot) {
+                code.push(Op.LoadLocal { slot })
+            } else {
+                code.push(Op.LoadGlobal { name: name.clone() })
+            }
+        }
+        .Unary { op, arg, .. } => {
+            emit_expr(mut code, locals, arg)
+            code.push(Op.Unary { op })
+        }
+        .Binary { op, left, right, .. } => {
+            emit_expr(mut code, locals, left)
+            emit_expr(mut code, locals, right)
+            code.push(Op.Binary { op })
+        }
+        .If { cond, then_br, else_br, .. } => {
+            emit_expr(mut code, locals, cond)
+            let jif_idx = code.len()
+            code.push(Op.JumpIfFalse { target: 0 })
+
+            emit_expr(mut code, locals, then_br)
+            let jmp_idx = code.len()
+            code.push(Op.Jump { target: 0 })
+
+            let else_start = code.len()
+            code[jif_idx] = Op.JumpIfFalse { target: else_start }
+
+            emit_expr(mut code, locals, else_br)
+            let end_addr = code.len()
+            code[jmp_idx] = Op.Jump { target: end_addr }
+        }
+        .Call { name, args, .. } => {
+            for i in 0..args.len() {
+                emit_expr(mut code, locals, args[i])
+            }
+            code.push(Op.Call { name: name.clone(), arity: args.len() })
+        }
+    }
+}
+
+pub fn compile_expr(expr: Expr) -> Chunk {
+    let code: Vec<Op> = []
+    emit_expr(mut code, Map.new(), expr)
+    code.push(Op.Return)
+    Chunk { code }
+}
+
+pub fn compile_fn(def: FnDef) -> CompiledFn {
+    let locals: Map<str, u64> = Map.new()
+    for i in 0..def.params.len() {
+        locals.insert(def.params[i].clone(), i)
+    }
+    let code: Vec<Op> = []
+    emit_expr(mut code, locals, def.body)
+    code.push(Op.Return)
+    CompiledFn {
+        name: def.name.clone()
+        arity: def.params.len()
+        chunk: Chunk { code }
+    }
+}
+
+pub fn compile_stmt_preview(stmt: Stmt) -> Chunk {
+    match stmt {
+        .Eval { expr } => compile_expr(expr)
+        .Assign { expr, .. } => compile_expr(expr)
+        .DefFn { def } => compile_fn(def).chunk
+    }
+}

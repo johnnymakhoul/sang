@@ -1,4 +1,4 @@
-namespace repl
+namespace sang
 
 @derive(Eq)
 pub struct FnSig {
