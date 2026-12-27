@@ -7,7 +7,7 @@ pub enum Step {
 }
 
 fn help_text() -> str {
-    "Sang — prefix language compiler & GC VM (Lex -> Parse -> Sema -> Uniquify -> Opt -> IR -> VM / C)\n  Expressions:  + 2 2, \"hello\", [1 2 3], true, false, not == 1 2\n  Conditionals: if <= n 1 n + fib - n 1 fib - n 2   (ops: < > <= >= == != not)\n  Variables:    let x + 2 3   or   = x [1 2 3]   (built-ins: ans, pi, e, tau)\n  Functions:    defn sq x * x x   |   fn x * x x   |   call f x   |   (call f a b)\n  Strings/List: concat, len, cons, head, tail, nth, empty\n  Math:         neg, abs, sqrt, pow, min, max, sin, cos, tan, ln, log10, floor, ceil, round\n  Commands:     :ast  :type  :uniq  :opt  :ir  :emit  :vars  :fns  :heap  :gc  :clear  :help  :quit\n"
+    "Sang — prefix language compiler & GC VM (Lex -> Parse -> Sema -> Uniquify -> ANF -> Opt -> IR -> VM / C)\n  Expressions:  + 2 2, \"hello\", [1 2 3], true, false, not == 1 2\n  Conditionals: if <= n 1 n + fib - n 1 fib - n 2   (ops: < > <= >= == != not)\n  Variables:    let x + 2 3   or   = x [1 2 3]   (built-ins: ans, pi, e, tau)\n  Functions:    defn sq x * x x   |   fn x * x x   |   call f x   |   (call f a b)\n  Strings/List: concat, len, cons, head, tail, nth, empty\n  Math:         neg, abs, sqrt, pow, min, max, sin, cos, tan, ln, log10, floor, ceil, round\n  Commands:     :ast  :type  :uniq  :anf  :opt  :ir  :emit  :vars  :fns  :heap  :gc  :clear  :help  :quit\n"
 }
 
 fn format_vars(env: Env) -> str {
@@ -112,6 +112,23 @@ pub fn eval_line(mut env: Env, raw: str) -> Step {
             err => return Step.Output { text: format_error(src, err) }
         }
         return Step.Output { text: "${uniquify_stmt(stmt).format()}\n" }
+    }
+    if line.starts_with(":anf ") {
+        let src = line[5..line.len()].trim()
+        if env.fns.get_view(src) is .Some(def) {
+            return Step.Output { text: anf_fn(uniquify_fn(def)).format() }
+        }
+        let stmt = parse_with(src, env.arities()) catch {
+            err => return Step.Output { text: format_error(src, err) }
+        }
+        let _ = check_stmt(env.symbols(), stmt) catch {
+            err => return Step.Output { text: format_error(src, err) }
+        }
+        match uniquify_stmt(stmt) {
+            .DefFn { def } => return Step.Output { text: anf_fn(def).format() }
+            .Eval { expr } => return Step.Output { text: anf_expr(expr).format() }
+            .Assign { name, expr } => return Step.Output { text: "# let $name\n${anf_expr(expr).format()}" }
+        }
     }
     if line.starts_with(":opt ") {
         let src = line[5..line.len()].trim()
@@ -675,6 +692,30 @@ test "uniquify pass renames shadowed variables uniquely" {
     match eval_line(mut env, ":uniq defn add_g x + x g") {
         Step.Output { text } => {
             assert text == "(defn add_g (x.0) (+ x.0 g))\n"
+        }
+        _ => assert false
+    }
+}
+
+test "ANF pass flattens nested expressions into atomic operands" {
+    let env = Env {}
+
+    match eval_line(mut env, ":anf * + 2 3 - 10 4") {
+        Step.Output { text } => {
+            assert text == "let tmp.0 = (+ 2 3)\nlet tmp.1 = (- 10 4)\n(* tmp.0 tmp.1)\n"
+        }
+        _ => assert false
+    }
+
+    let _ = eval_expr(mut env, "defn fib n if <= n 1 n + fib - n 1 fib - n 2")?
+    match eval_line(mut env, ":anf fib") {
+        Step.Output { text } => {
+            assert text.contains("defn fib (n.0):\n")
+            assert text.contains("let tmp.0 = (<= n.0 1)\n")
+            assert text.contains("if tmp.0:\n")
+            assert text.contains("let tmp.1 = (- n.0 1)\n")
+            assert text.contains("let tmp.2 = (fib tmp.1)\n")
+            assert text.contains("(+ tmp.2 tmp.4)\n")
         }
         _ => assert false
     }

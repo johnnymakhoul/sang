@@ -1,0 +1,305 @@
+namespace sang
+
+// Essentials of Compilation — Pass 2: remove_complex_operands (A-Normal Form / ANF).
+// Flattens nested expressions into `let tmp.N = ...` bindings so every operator,
+// call, and branch condition takes only atomic operands (literals or variables).
+
+@derive(Eq)
+pub enum Atom {
+    Num { value: f64 }
+    Bool { value: bool }
+    Str { value: str }
+    Var { name: str }
+}
+
+@derive(Eq)
+pub enum ComplexExpr {
+    Atom { atom: Atom }
+    Unary { op: UnaryOp, arg: Atom }
+    Binary { op: BinOp, left: Atom, right: Atom }
+    List { items: Vec<Atom> }
+    Call { name: str, args: Vec<Atom> }
+    CallExpr { callee: Atom, args: Vec<Atom> }
+    Lambda { params: Vec<str>, body: AnfExpr }
+    If { cond: Atom, then_br: AnfExpr, else_br: AnfExpr }
+}
+
+@derive(Eq)
+pub struct AnfBinding {
+    pub name: str
+    pub rhs: ComplexExpr
+}
+
+@derive(Eq)
+pub enum AnfExpr {
+    Return { value: ComplexExpr }
+    Let { name: str, rhs: ComplexExpr, body: AnfExpr }
+    If { cond: Atom, then_br: AnfExpr, else_br: AnfExpr }
+}
+
+@derive(Eq)
+pub struct AnfFn {
+    pub name: str
+    pub params: Vec<str>
+    pub body: AnfExpr
+}
+
+@derive(Copy)
+struct AnfState {
+    next_tmp: u64 = 0
+}
+
+fn fresh_tmp(mut st: AnfState) -> str {
+    let id = st.next_tmp
+    st.next_tmp += 1
+    "tmp.$id"
+}
+
+fn wrap_bindings(bindings: Vec<AnfBinding>, move tail: AnfExpr) -> AnfExpr {
+    let acc = tail
+    let i = bindings.len()
+    while i > 0 {
+        i -= 1
+        let b = bindings[i].clone()
+        acc = AnfExpr.Let { name: b.name, rhs: b.rhs, body: acc }
+    }
+    acc
+}
+
+fn rco_atom(expr: Expr, mut st: AnfState, mut bindings: Vec<AnfBinding>) -> Atom {
+    match expr {
+        .Num { value, .. } => Atom.Num { value }
+        .Bool { value, .. } => Atom.Bool { value }
+        .Str { value, .. } => Atom.Str { value: value.clone() }
+        .Var { name, .. } => Atom.Var { name: name.clone() }
+        .Unary { op, arg, .. } => {
+            let a = rco_atom(arg, mut st, mut bindings)
+            let tmp = fresh_tmp(mut st)
+            bindings.push(AnfBinding { name: tmp.clone(), rhs: ComplexExpr.Unary { op, arg: a } })
+            Atom.Var { name: tmp }
+        }
+        .Binary { op, left, right, .. } => {
+            let l = rco_atom(left, mut st, mut bindings)
+            let r = rco_atom(right, mut st, mut bindings)
+            let tmp = fresh_tmp(mut st)
+            bindings.push(AnfBinding { name: tmp.clone(), rhs: ComplexExpr.Binary { op, left: l, right: r } })
+            Atom.Var { name: tmp }
+        }
+        .List { items, .. } => {
+            let atoms: Vec<Atom> = []
+            for i in 0..items.len() {
+                atoms.push(rco_atom(items[i], mut st, mut bindings))
+            }
+            let tmp = fresh_tmp(mut st)
+            bindings.push(AnfBinding { name: tmp.clone(), rhs: ComplexExpr.List { items: atoms } })
+            Atom.Var { name: tmp }
+        }
+        .Call { name, args, .. } => {
+            let atoms: Vec<Atom> = []
+            for i in 0..args.len() {
+                atoms.push(rco_atom(args[i], mut st, mut bindings))
+            }
+            let tmp = fresh_tmp(mut st)
+            bindings.push(AnfBinding { name: tmp.clone(), rhs: ComplexExpr.Call { name: name.clone(), args: atoms } })
+            Atom.Var { name: tmp }
+        }
+        .CallExpr { callee, args, .. } => {
+            let c = rco_atom(callee, mut st, mut bindings)
+            let atoms: Vec<Atom> = []
+            for i in 0..args.len() {
+                atoms.push(rco_atom(args[i], mut st, mut bindings))
+            }
+            let tmp = fresh_tmp(mut st)
+            bindings.push(AnfBinding { name: tmp.clone(), rhs: ComplexExpr.CallExpr { callee: c, args: atoms } })
+            Atom.Var { name: tmp }
+        }
+        .Lambda { params, body, .. } => {
+            let anf_body = rco_expr(body, mut st)
+            let tmp = fresh_tmp(mut st)
+            bindings.push(AnfBinding { name: tmp.clone(), rhs: ComplexExpr.Lambda { params: params.clone(), body: anf_body } })
+            Atom.Var { name: tmp }
+        }
+        .If { cond, then_br, else_br, .. } => {
+            let c = rco_atom(cond, mut st, mut bindings)
+            let t = rco_expr(then_br, mut st)
+            let e = rco_expr(else_br, mut st)
+            let tmp = fresh_tmp(mut st)
+            bindings.push(AnfBinding { name: tmp.clone(), rhs: ComplexExpr.If { cond: c, then_br: t, else_br: e } })
+            Atom.Var { name: tmp }
+        }
+    }
+}
+
+fn rco_expr(expr: Expr, mut st: AnfState) -> AnfExpr {
+    let bindings: Vec<AnfBinding> = []
+    match expr {
+        .Num { value, .. } => AnfExpr.Return { value: ComplexExpr.Atom { atom: Atom.Num { value } } }
+        .Bool { value, .. } => AnfExpr.Return { value: ComplexExpr.Atom { atom: Atom.Bool { value } } }
+        .Str { value, .. } => AnfExpr.Return { value: ComplexExpr.Atom { atom: Atom.Str { value: value.clone() } } }
+        .Var { name, .. } => AnfExpr.Return { value: ComplexExpr.Atom { atom: Atom.Var { name: name.clone() } } }
+        .Unary { op, arg, .. } => {
+            let a = rco_atom(arg, mut st, mut bindings)
+            wrap_bindings(bindings, AnfExpr.Return { value: ComplexExpr.Unary { op, arg: a } })
+        }
+        .Binary { op, left, right, .. } => {
+            let l = rco_atom(left, mut st, mut bindings)
+            let r = rco_atom(right, mut st, mut bindings)
+            wrap_bindings(bindings, AnfExpr.Return { value: ComplexExpr.Binary { op, left: l, right: r } })
+        }
+        .List { items, .. } => {
+            let atoms: Vec<Atom> = []
+            for i in 0..items.len() {
+                atoms.push(rco_atom(items[i], mut st, mut bindings))
+            }
+            wrap_bindings(bindings, AnfExpr.Return { value: ComplexExpr.List { items: atoms } })
+        }
+        .Call { name, args, .. } => {
+            let atoms: Vec<Atom> = []
+            for i in 0..args.len() {
+                atoms.push(rco_atom(args[i], mut st, mut bindings))
+            }
+            wrap_bindings(bindings, AnfExpr.Return { value: ComplexExpr.Call { name: name.clone(), args: atoms } })
+        }
+        .CallExpr { callee, args, .. } => {
+            let c = rco_atom(callee, mut st, mut bindings)
+            let atoms: Vec<Atom> = []
+            for i in 0..args.len() {
+                atoms.push(rco_atom(args[i], mut st, mut bindings))
+            }
+            wrap_bindings(bindings, AnfExpr.Return { value: ComplexExpr.CallExpr { callee: c, args: atoms } })
+        }
+        .Lambda { params, body, .. } => {
+            let anf_body = rco_expr(body, mut st)
+            AnfExpr.Return { value: ComplexExpr.Lambda { params: params.clone(), body: anf_body } }
+        }
+        .If { cond, then_br, else_br, .. } => {
+            let c = rco_atom(cond, mut st, mut bindings)
+            let t = rco_expr(then_br, mut st)
+            let e = rco_expr(else_br, mut st)
+            wrap_bindings(bindings, AnfExpr.If { cond: c, then_br: t, else_br: e })
+        }
+    }
+}
+
+pub fn anf_expr(expr: Expr) -> AnfExpr {
+    let st = AnfState {}
+    rco_expr(expr, mut st)
+}
+
+pub fn anf_fn(def: FnDef) -> AnfFn {
+    let st = AnfState {}
+    AnfFn {
+        name: def.name.clone()
+        params: def.params.clone()
+        body: rco_expr(def.body, mut st)
+    }
+}
+
+fn push_indent(mut out: str, depth: u64) {
+    for _i in 0..depth {
+        out.push("  ")
+    }
+}
+
+pub fn Atom.format(a: Atom) -> str {
+    match a {
+        .Num { value } => format_num(value)
+        .Bool { value } => if value { "true" } else { "false" }
+        .Str { value } => "\"$value\""
+        .Var { name } => name.clone()
+    }
+}
+
+fn format_complex(mut out: str, expr: ComplexExpr, depth: u64) {
+    match expr {
+        .Atom { atom } => out.push(atom.format())
+        .Unary { op, arg } => out.push("(${op.symbol()} ${arg.format()})")
+        .Binary { op, left, right } => out.push("(${op.symbol()} ${left.format()} ${right.format()})")
+        .List { items } => {
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(" ") }
+                out.push(items[i].format())
+            }
+            out.push("]")
+        }
+        .Call { name, args } => {
+            out.push("($name")
+            for i in 0..args.len() {
+                out.push(" ")
+                out.push(args[i].format())
+            }
+            out.push(")")
+        }
+        .CallExpr { callee, args } => {
+            out.push("(call ${callee.format()}")
+            for i in 0..args.len() {
+                out.push(" ")
+                out.push(args[i].format())
+            }
+            out.push(")")
+        }
+        .Lambda { params, body } => {
+            out.push("fn (")
+            for i in 0..params.len() {
+                if i > 0 { out.push(" ") }
+                out.push(params[i])
+            }
+            out.push("):\n")
+            format_anf_expr(mut out, body, depth + 1)
+        }
+        .If { cond, then_br, else_br } => {
+            out.push("if ${cond.format()}:\n")
+            format_anf_expr(mut out, then_br, depth + 1)
+            push_indent(mut out, depth)
+            out.push("else:\n")
+            format_anf_expr(mut out, else_br, depth + 1)
+        }
+    }
+}
+
+fn format_anf_expr(mut out: str, expr: AnfExpr, depth: u64) {
+    match expr {
+        .Return { value } => {
+            push_indent(mut out, depth)
+            format_complex(mut out, value, depth)
+            if !out.ends_with("\n") {
+                out.push("\n")
+            }
+        }
+        .Let { name, rhs, body } => {
+            push_indent(mut out, depth)
+            out.push("let $name = ")
+            format_complex(mut out, rhs, depth)
+            if !out.ends_with("\n") {
+                out.push("\n")
+            }
+            format_anf_expr(mut out, body, depth)
+        }
+        .If { cond, then_br, else_br } => {
+            push_indent(mut out, depth)
+            out.push("if ${cond.format()}:\n")
+            format_anf_expr(mut out, then_br, depth + 1)
+            push_indent(mut out, depth)
+            out.push("else:\n")
+            format_anf_expr(mut out, else_br, depth + 1)
+        }
+    }
+}
+
+pub fn AnfExpr.format(expr: AnfExpr) -> str {
+    let out = ""
+    format_anf_expr(mut out, expr, 0)
+    out
+}
+
+pub fn AnfFn.format(f: AnfFn) -> str {
+    let out = "defn ${f.name} ("
+    for i in 0..f.params.len() {
+        if i > 0 { out.push(" ") }
+        out.push(f.params[i])
+    }
+    out.push("):\n")
+    format_anf_expr(mut out, f.body, 1)
+    out
+}
