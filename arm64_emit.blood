@@ -1,0 +1,307 @@
+namespace sang
+
+// Essentials of Compilation — Pass 6: patch_instructions + prelude_and_conclusion.
+// Emits real, runnable macOS Apple Silicon (ARM64 Mach-O) `.s` assembly directly
+// from register-allocated `RegAllocResult` — zero C in the middle.
+
+struct ConstPool {
+    bits: Vec<u64> = []
+    comments: Vec<str> = []
+}
+
+fn intern_f64(mut pool: ConstPool, v: f64) -> str {
+    let b = std.f64.to_bits(v)
+    for i in 0..pool.bits.len() {
+        if pool.bits[i] == b {
+            return "L_const_$i"
+        }
+    }
+    let idx = pool.bits.len()
+    pool.bits.push(b)
+    pool.comments.push(c_float(v))
+    "L_const_$idx"
+}
+
+fn resolve_global_f64(env: Env, name: str) -> f64 fails { EvalError } {
+    if name == "pi" {
+        std.f64.PI
+    } else if name == "e" {
+        std.f64.E
+    } else if name == "tau" {
+        std.f64.TAU
+    } else if name == "ans" {
+        match env.ans {
+            .Num { value } => value
+            .Bool { value } => if value { 1.0 } else { 0.0 }
+            .Obj { .. } => fail EvalError { msg: "ARM64 backend supports Num/Bool globals only" }
+        }
+    } else if env.vars.lookup(name) is .Some(v) {
+        match v {
+            .Num { value } => value
+            .Bool { value } => if value { 1.0 } else { 0.0 }
+            .Obj { .. } => fail EvalError { msg: "ARM64 backend supports Num/Bool globals only" }
+        }
+    } else {
+        fail EvalError { msg: "undefined global '$name' in ARM64 emit" }
+    }
+}
+
+fn load_op(mut out: str, mut pool: ConstPool, env: Env, op: Operand, scratch: str) -> str fails { EvalError } {
+    match op {
+        .Reg { name } => name.clone()
+        .Stack { offset } => {
+            out.push("    ldr $scratch, [sp, #$offset]\n")
+            scratch.clone()
+        }
+        .ImmF64 { value } => {
+            let lbl = intern_f64(mut pool, value)
+            out.push("    adrp x9, $lbl@PAGE\n")
+            out.push("    ldr $scratch, [x9, $lbl@PAGEOFF]\n")
+            scratch.clone()
+        }
+        .ImmBool { value } => {
+            let lbl = intern_f64(mut pool, if value { 1.0 } else { 0.0 })
+            out.push("    adrp x9, $lbl@PAGE\n")
+            out.push("    ldr $scratch, [x9, $lbl@PAGEOFF]\n")
+            scratch.clone()
+        }
+        .Global { name } => {
+            let val = resolve_global_f64(env, name)?
+            let lbl = intern_f64(mut pool, val)
+            out.push("    adrp x9, $lbl@PAGE\n")
+            out.push("    ldr $scratch, [x9, $lbl@PAGEOFF]\n")
+            scratch.clone()
+        }
+        .Var { name } => fail EvalError { msg: "unallocated virtual variable '$name' in Pass 6" }
+    }
+}
+
+fn dst_reg_or(dst: Operand, scratch: str) -> str {
+    match dst {
+        .Reg { name } => name.clone()
+        _ => scratch.clone()
+    }
+}
+
+fn store_dst(mut out: str, dst: Operand, src_reg: str) {
+    match dst {
+        .Reg { name } => {
+            if name != src_reg {
+                out.push("    fmov $name, $src_reg\n")
+            }
+        }
+        .Stack { offset } => {
+            out.push("    str $src_reg, [sp, #$offset]\n")
+        }
+        _ => {}
+    }
+}
+
+fn align16(n: u64) -> u64 {
+    let rem = n % 16
+    if rem == 0 { n } else { n + (16 - rem) }
+}
+
+fn emit_arm64_instr(mut out: str, mut pool: ConstPool, env: Env, fn_name: str, instr: Instr) fails { EvalError } {
+    match instr {
+        .Fmov { dst, src } => {
+            let r = load_op(mut out, mut pool, env, src, "d28")?
+            store_dst(mut out, dst, r)
+        }
+        .Fneg { dst, src } => {
+            let r = load_op(mut out, mut pool, env, src, "d28")?
+            let d = dst_reg_or(dst, "d28")
+            out.push("    fneg $d, $r\n")
+            store_dst(mut out, dst, d)
+        }
+        .Fadd { dst, lhs, rhs } => {
+            let rl = load_op(mut out, mut pool, env, lhs, "d28")?
+            let rr = load_op(mut out, mut pool, env, rhs, "d29")?
+            let d = dst_reg_or(dst, "d28")
+            out.push("    fadd $d, $rl, $rr\n")
+            store_dst(mut out, dst, d)
+        }
+        .Fsub { dst, lhs, rhs } => {
+            let rl = load_op(mut out, mut pool, env, lhs, "d28")?
+            let rr = load_op(mut out, mut pool, env, rhs, "d29")?
+            let d = dst_reg_or(dst, "d28")
+            out.push("    fsub $d, $rl, $rr\n")
+            store_dst(mut out, dst, d)
+        }
+        .Fmul { dst, lhs, rhs } => {
+            let rl = load_op(mut out, mut pool, env, lhs, "d28")?
+            let rr = load_op(mut out, mut pool, env, rhs, "d29")?
+            let d = dst_reg_or(dst, "d28")
+            out.push("    fmul $d, $rl, $rr\n")
+            store_dst(mut out, dst, d)
+        }
+        .Fdiv { dst, lhs, rhs } => {
+            let rl = load_op(mut out, mut pool, env, lhs, "d28")?
+            let rr = load_op(mut out, mut pool, env, rhs, "d29")?
+            let d = dst_reg_or(dst, "d28")
+            out.push("    fdiv $d, $rl, $rr\n")
+            store_dst(mut out, dst, d)
+        }
+        .Fcmp { lhs, rhs } => {
+            let rl = load_op(mut out, mut pool, env, lhs, "d28")?
+            let rr = load_op(mut out, mut pool, env, rhs, "d29")?
+            out.push("    fcmp $rl, $rr\n")
+        }
+        .Cset { dst, cc } => {
+            out.push("    cset x9, ${cc.asm_name()}\n")
+            let d = dst_reg_or(dst, "d28")
+            out.push("    ucvtf $d, x9\n")
+            store_dst(mut out, dst, d)
+        }
+        .Not { dst, src } => {
+            let r = load_op(mut out, mut pool, env, src, "d28")?
+            out.push("    fcmp $r, #0.0\n")
+            out.push("    cset x9, eq\n")
+            let d = dst_reg_or(dst, "d28")
+            out.push("    ucvtf $d, x9\n")
+            store_dst(mut out, dst, d)
+        }
+        .Call { label, .. } => {
+            out.push("    bl $label\n")
+        }
+        .Cbnz { cond, target } => {
+            let r = load_op(mut out, mut pool, env, cond, "d28")?
+            out.push("    fcmp $r, #0.0\n")
+            out.push("    b.ne L_${fn_name}_$target\n")
+        }
+        .B { target } => {
+            out.push("    b L_${fn_name}_$target\n")
+        }
+    }
+}
+
+fn emit_arm64_fn_into(mut out: str, mut pool: ConstPool, env: Env, ra: RegAllocResult) fails { EvalError } {
+    let fn_name = ra.func.name
+    let spill_bytes = ra.spill_count * 8
+    let callee_len = ra.callee_saved_used.len()
+    let fp_off = align16(spill_bytes + callee_len * 8)
+    let frame_size = fp_off + 16
+
+    out.push(".p2align 2\n")
+    out.push("_sang_$fn_name:\n")
+    // Prologue: allocate 16-byte aligned frame, save fp/lr and callee-saved d-regs.
+    out.push("    sub sp, sp, #$frame_size\n")
+    out.push("    stp x29, x30, [sp, #$fp_off]\n")
+    out.push("    add x29, sp, #$fp_off\n")
+    for i in 0..callee_len {
+        let off = spill_bytes + i * 8
+        out.push("    str ${ra.callee_saved_used[i]}, [sp, #$off]\n")
+    }
+
+    for bi in 0..ra.func.blocks.len() {
+        let blk = ra.func.blocks[bi]
+        out.push("L_${fn_name}_${blk.label}:\n")
+        for ii in 0..blk.instrs.len() {
+            emit_arm64_instr(mut out, mut pool, env, fn_name, blk.instrs[ii])?
+        }
+    }
+
+    // Epilogue (conclusion): restore callee-saved d-regs, fp/lr, pop frame, ret.
+    out.push("L_${fn_name}_conclusion:\n")
+    for i in 0..callee_len {
+        let off = spill_bytes + i * 8
+        out.push("    ldr ${ra.callee_saved_used[i]}, [sp, #$off]\n")
+    }
+    out.push("    ldp x29, x30, [sp, #$fp_off]\n")
+    out.push("    add sp, sp, #$frame_size\n")
+    out.push("    ret\n\n")
+}
+
+fn emit_const_pool(mut out: str, pool: ConstPool) {
+    if pool.bits.len() == 0 {
+        return
+    }
+    out.push(".section __TEXT,__const\n")
+    out.push(".p2align 3\n")
+    for i in 0..pool.bits.len() {
+        out.push("L_const_$i:\n")
+        out.push("    .quad ${pool.bits[i]} ; ${pool.comments[i]}\n")
+    }
+}
+
+pub fn emit_arm64_function(env: Env, def: FnDef) -> str fails { EvalError } {
+    let cf = cfg_fn(anf_fn(uniquify_fn(def)))
+    let af = select_instructions(cf.name, cf.params, cf.graph)?
+    let ra = allocate_registers(af)
+
+    let pool = ConstPool {}
+    let out = "; Generated by Sang native ARM64 compiler (Passes 1-6)\n.text\n\n"
+    emit_arm64_fn_into(mut out, mut pool, env, ra)?
+    emit_const_pool(mut out, pool)
+    out
+}
+
+pub fn emit_arm64_program(env: Env, entry_expr: Expr, ret_ty: Type) -> str fails { EvalError } {
+    let pool = ConstPool {}
+    let out = "; Generated by Sang native ARM64 compiler (Passes 1-6, zero C)\n.text\n\n"
+
+    // Emit every defined function in env.fns.
+    let keys = env.fns.keys_view()
+    for i in 0..keys.len() {
+        if env.fns.get_cloned(keys[i]) is .Some(def) {
+            let cf = cfg_fn(anf_fn(uniquify_fn(def)))
+            let af = select_instructions(cf.name, cf.params, cf.graph)?
+            let ra = allocate_registers(af)
+            emit_arm64_fn_into(mut out, mut pool, env, ra)?
+        }
+    }
+
+    // Emit _sang_entry for the top-level expression.
+    let entry_g = explicate_anf(anf_expr(entry_expr))
+    let entry_af = select_instructions("entry", [], entry_g)?
+    let entry_ra = allocate_registers(entry_af)
+    emit_arm64_fn_into(mut out, mut pool, env, entry_ra)?
+
+    // Emit macOS ARM64 _main wrapper calling _sang_entry and printing via _printf / _puts.
+    out.push(".globl _main\n")
+    out.push(".p2align 2\n")
+    out.push("_main:\n")
+    out.push("    sub sp, sp, #32\n")
+    out.push("    stp x29, x30, [sp, #16]\n")
+    out.push("    add x29, sp, #16\n")
+    out.push("    bl _sang_entry\n")
+    match ret_ty {
+        .Bool => {
+            out.push("    fcmp d0, #0.0\n")
+            out.push("    b.eq L_main_false\n")
+            out.push("    adrp x0, L_str_true@PAGE\n")
+            out.push("    add x0, x0, L_str_true@PAGEOFF\n")
+            out.push("    b L_main_print\n")
+            out.push("L_main_false:\n")
+            out.push("    adrp x0, L_str_false@PAGE\n")
+            out.push("    add x0, x0, L_str_false@PAGEOFF\n")
+            out.push("L_main_print:\n")
+            out.push("    bl _puts\n")
+        }
+        _ => {
+            // macOS ARM64 ABI: variadic args to _printf are passed on the stack at [sp, #0].
+            out.push("    str d0, [sp, #0]\n")
+            out.push("    adrp x0, L_fmt_num@PAGE\n")
+            out.push("    add x0, x0, L_fmt_num@PAGEOFF\n")
+            out.push("    bl _printf\n")
+        }
+    }
+    out.push("    mov w0, #0\n")
+    out.push("    ldp x29, x30, [sp, #16]\n")
+    out.push("    add sp, sp, #32\n")
+    out.push("    ret\n\n")
+
+    emit_const_pool(mut out, pool)
+
+    out.push("\n.section __TEXT,__cstring,cstring_literals\n")
+    match ret_ty {
+        .Bool => {
+            out.push("L_str_true:\n    .asciz \"true\"\n")
+            out.push("L_str_false:\n    .asciz \"false\"\n")
+        }
+        _ => {
+            out.push("L_fmt_num:\n    .asciz \"%.15g\\n\"\n")
+        }
+    }
+    out
+}
