@@ -1,0 +1,281 @@
+namespace sang
+
+// Essentials of Compilation — Pass 3: explicate_control (Control-Flow Graph).
+// Lowers nested ANF `let` and `if` trees into a flat list of labeled BasicBlocks
+// where every block is straight-line assignments ending in Return, Goto, or Branch.
+
+@derive(Eq)
+pub enum CfgRhs {
+    Atom { atom: Atom }
+    Unary { op: UnaryOp, arg: Atom }
+    Binary { op: BinOp, left: Atom, right: Atom }
+    List { items: Vec<Atom> }
+    Call { name: str, args: Vec<Atom> }
+    CallExpr { callee: Atom, args: Vec<Atom> }
+    Lambda { params: Vec<str>, cfg: CfgGraph }
+}
+
+@derive(Eq)
+pub struct CfgAssign {
+    pub dst: str
+    pub rhs: CfgRhs
+}
+
+@derive(Eq)
+pub enum CfgTerm {
+    Return { value: CfgRhs }
+    Goto { label: str }
+    Branch { cond: Atom, then_label: str, else_label: str }
+}
+
+@derive(Eq)
+pub struct BasicBlock {
+    pub label: str
+    pub assigns: Vec<CfgAssign> = []
+    pub term: CfgTerm
+}
+
+@derive(Eq)
+pub struct CfgGraph {
+    pub blocks: Vec<BasicBlock> = []
+}
+
+@derive(Eq)
+pub struct CfgFn {
+    pub name: str
+    pub params: Vec<str>
+    pub graph: CfgGraph
+}
+
+struct CfgBuilder {
+    next_block: u64 = 0
+    blocks: Vec<BasicBlock> = []
+}
+
+fn fresh_block_label(mut b: CfgBuilder) -> str {
+    let id = b.next_block
+    b.next_block += 1
+    "block_$id"
+}
+
+fn lower_simple_rhs(rhs: ComplexExpr) -> CfgRhs {
+    match rhs {
+        .Atom { atom } => CfgRhs.Atom { atom: atom.clone() }
+        .Unary { op, arg } => CfgRhs.Unary { op, arg: arg.clone() }
+        .Binary { op, left, right } => CfgRhs.Binary { op, left: left.clone(), right: right.clone() }
+        .List { items } => CfgRhs.List { items: items.clone() }
+        .Call { name, args } => CfgRhs.Call { name: name.clone(), args: args.clone() }
+        .CallExpr { callee, args } => CfgRhs.CallExpr { callee: callee.clone(), args: args.clone() }
+        .Lambda { params, body } => CfgRhs.Lambda { params: params.clone(), cfg: explicate_anf(body) }
+        .If { .. } => CfgRhs.Atom { atom: Atom.Bool { value: false } }
+    }
+}
+
+fn explicate_assign(
+    mut b: CfgBuilder,
+    label: str,
+    move assigns_in: Vec<CfgAssign>,
+    expr: AnfExpr,
+    dst: str,
+    cont_label: str,
+) {
+    let assigns = assigns_in
+    match expr {
+        .Return { value } => {
+            if value is .If { cond, then_br, else_br } {
+                let then_lbl = fresh_block_label(mut b)
+                let else_lbl = fresh_block_label(mut b)
+                b.blocks.push(BasicBlock {
+                    label: label.clone()
+                    assigns
+                    term: CfgTerm.Branch { cond: cond.clone(), then_label: then_lbl.clone(), else_label: else_lbl.clone() }
+                })
+                explicate_assign(mut b, then_lbl, [], then_br, dst, cont_label)
+                explicate_assign(mut b, else_lbl, [], else_br, dst, cont_label)
+            } else {
+                assigns.push(CfgAssign { dst: dst.clone(), rhs: lower_simple_rhs(value) })
+                b.blocks.push(BasicBlock {
+                    label: label.clone()
+                    assigns
+                    term: CfgTerm.Goto { label: cont_label.clone() }
+                })
+            }
+        }
+        .Let { name, rhs, body } => {
+            if rhs is .If { cond, then_br, else_br } {
+                let join_lbl = fresh_block_label(mut b)
+                let then_lbl = fresh_block_label(mut b)
+                let else_lbl = fresh_block_label(mut b)
+                b.blocks.push(BasicBlock {
+                    label: label.clone()
+                    assigns
+                    term: CfgTerm.Branch { cond: cond.clone(), then_label: then_lbl.clone(), else_label: else_lbl.clone() }
+                })
+                explicate_assign(mut b, then_lbl, [], then_br, name, join_lbl)
+                explicate_assign(mut b, else_lbl, [], else_br, name, join_lbl)
+                explicate_assign(mut b, join_lbl, [], body, dst, cont_label)
+            } else {
+                assigns.push(CfgAssign { dst: name.clone(), rhs: lower_simple_rhs(rhs) })
+                explicate_assign(mut b, label, move assigns, body, dst, cont_label)
+            }
+        }
+        .If { cond, then_br, else_br } => {
+            let then_lbl = fresh_block_label(mut b)
+            let else_lbl = fresh_block_label(mut b)
+            b.blocks.push(BasicBlock {
+                label: label.clone()
+                assigns
+                term: CfgTerm.Branch { cond: cond.clone(), then_label: then_lbl.clone(), else_label: else_lbl.clone() }
+            })
+            explicate_assign(mut b, then_lbl, [], then_br, dst, cont_label)
+            explicate_assign(mut b, else_lbl, [], else_br, dst, cont_label)
+        }
+    }
+}
+
+fn explicate_tail(mut b: CfgBuilder, label: str, move assigns_in: Vec<CfgAssign>, expr: AnfExpr) {
+    let assigns = assigns_in
+    match expr {
+        .Return { value } => {
+            if value is .If { cond, then_br, else_br } {
+                let then_lbl = fresh_block_label(mut b)
+                let else_lbl = fresh_block_label(mut b)
+                b.blocks.push(BasicBlock {
+                    label: label.clone()
+                    assigns
+                    term: CfgTerm.Branch { cond: cond.clone(), then_label: then_lbl.clone(), else_label: else_lbl.clone() }
+                })
+                explicate_tail(mut b, then_lbl, [], then_br)
+                explicate_tail(mut b, else_lbl, [], else_br)
+            } else {
+                b.blocks.push(BasicBlock {
+                    label: label.clone()
+                    assigns
+                    term: CfgTerm.Return { value: lower_simple_rhs(value) }
+                })
+            }
+        }
+        .Let { name, rhs, body } => {
+            if rhs is .If { cond, then_br, else_br } {
+                let join_lbl = fresh_block_label(mut b)
+                let then_lbl = fresh_block_label(mut b)
+                let else_lbl = fresh_block_label(mut b)
+                b.blocks.push(BasicBlock {
+                    label: label.clone()
+                    assigns
+                    term: CfgTerm.Branch { cond: cond.clone(), then_label: then_lbl.clone(), else_label: else_lbl.clone() }
+                })
+                explicate_assign(mut b, then_lbl, [], then_br, name, join_lbl)
+                explicate_assign(mut b, else_lbl, [], else_br, name, join_lbl)
+                explicate_tail(mut b, join_lbl, [], body)
+            } else {
+                assigns.push(CfgAssign { dst: name.clone(), rhs: lower_simple_rhs(rhs) })
+                explicate_tail(mut b, label, move assigns, body)
+            }
+        }
+        .If { cond, then_br, else_br } => {
+            let then_lbl = fresh_block_label(mut b)
+            let else_lbl = fresh_block_label(mut b)
+            b.blocks.push(BasicBlock {
+                label: label.clone()
+                assigns
+                term: CfgTerm.Branch { cond: cond.clone(), then_label: then_lbl.clone(), else_label: else_lbl.clone() }
+            })
+            explicate_tail(mut b, then_lbl, [], then_br)
+            explicate_tail(mut b, else_lbl, [], else_br)
+        }
+    }
+}
+
+pub fn explicate_anf(expr: AnfExpr) -> CfgGraph {
+    let b = CfgBuilder {}
+    explicate_tail(mut b, "start", [], expr)
+    CfgGraph { blocks: b.blocks }
+}
+
+pub fn cfg_fn(f: AnfFn) -> CfgFn {
+    CfgFn {
+        name: f.name.clone()
+        params: f.params.clone()
+        graph: explicate_anf(f.body)
+    }
+}
+
+fn format_cfg_rhs(rhs: CfgRhs) -> str {
+    match rhs {
+        .Atom { atom } => atom.format()
+        .Unary { op, arg } => "(${op.symbol()} ${arg.format()})"
+        .Binary { op, left, right } => "(${op.symbol()} ${left.format()} ${right.format()})"
+        .List { items } => {
+            let out = "["
+            for i in 0..items.len() {
+                if i > 0 { out.push(" ") }
+                out.push(items[i].format())
+            }
+            out.push("]")
+            out
+        }
+        .Call { name, args } => {
+            let out = "($name"
+            for i in 0..args.len() {
+                out.push(" ")
+                out.push(args[i].format())
+            }
+            out.push(")")
+            out
+        }
+        .CallExpr { callee, args } => {
+            let out = "(call ${callee.format()}"
+            for i in 0..args.len() {
+                out.push(" ")
+                out.push(args[i].format())
+            }
+            out.push(")")
+            out
+        }
+        .Lambda { params, .. } => {
+            let out = "<fn ("
+            for i in 0..params.len() {
+                if i > 0 { out.push(" ") }
+                out.push(params[i])
+            }
+            out.push(")>" )
+            out
+        }
+    }
+}
+
+fn format_cfg_graph_indented(mut out: str, g: CfgGraph, indent: str) {
+    for i in 0..g.blocks.len() {
+        let blk = g.blocks[i]
+        out.push("$indent${blk.label}:\n")
+        for j in 0..blk.assigns.len() {
+            let a = blk.assigns[j]
+            out.push("$indent  ${a.dst} = ${format_cfg_rhs(a.rhs)}\n")
+        }
+        match blk.term {
+            .Return { value } => out.push("$indent  return ${format_cfg_rhs(value)}\n")
+            .Goto { label } => out.push("$indent  goto $label\n")
+            .Branch { cond, then_label, else_label } => {
+                out.push("$indent  if ${cond.format()} goto $then_label else goto $else_label\n")
+            }
+        }
+    }
+}
+
+pub fn CfgGraph.format(g: CfgGraph) -> str {
+    let out = ""
+    format_cfg_graph_indented(mut out, g, "")
+    out
+}
+
+pub fn CfgFn.format(f: CfgFn) -> str {
+    let out = "defn ${f.name} ("
+    for i in 0..f.params.len() {
+        if i > 0 { out.push(" ") }
+        out.push(f.params[i])
+    }
+    out.push("):\n")
+    format_cfg_graph_indented(mut out, f.graph, "  ")
+    out
+}

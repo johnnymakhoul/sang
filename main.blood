@@ -7,7 +7,7 @@ pub enum Step {
 }
 
 fn help_text() -> str {
-    "Sang — prefix language compiler & GC VM (Lex -> Parse -> Sema -> Uniquify -> ANF -> Opt -> IR -> VM / C)\n  Expressions:  + 2 2, \"hello\", [1 2 3], true, false, not == 1 2\n  Conditionals: if <= n 1 n + fib - n 1 fib - n 2   (ops: < > <= >= == != not)\n  Variables:    let x + 2 3   or   = x [1 2 3]   (built-ins: ans, pi, e, tau)\n  Functions:    defn sq x * x x   |   fn x * x x   |   call f x   |   (call f a b)\n  Strings/List: concat, len, cons, head, tail, nth, empty\n  Math:         neg, abs, sqrt, pow, min, max, sin, cos, tan, ln, log10, floor, ceil, round\n  Commands:     :ast  :type  :uniq  :anf  :opt  :ir  :emit  :vars  :fns  :heap  :gc  :clear  :help  :quit\n"
+    "Sang — prefix language compiler & GC VM (Lex -> Parse -> Sema -> Uniquify -> ANF -> CFG -> Opt -> IR -> VM / C)\n  Expressions:  + 2 2, \"hello\", [1 2 3], true, false, not == 1 2\n  Conditionals: if <= n 1 n + fib - n 1 fib - n 2   (ops: < > <= >= == != not)\n  Variables:    let x + 2 3   or   = x [1 2 3]   (built-ins: ans, pi, e, tau)\n  Functions:    defn sq x * x x   |   fn x * x x   |   call f x   |   (call f a b)\n  Strings/List: concat, len, cons, head, tail, nth, empty\n  Math:         neg, abs, sqrt, pow, min, max, sin, cos, tan, ln, log10, floor, ceil, round\n  Commands:     :ast  :type  :uniq  :anf  :cfg  :opt  :ir  :emit  :vars  :fns  :heap  :gc  :clear  :help  :quit\n"
 }
 
 fn format_vars(env: Env) -> str {
@@ -128,6 +128,23 @@ pub fn eval_line(mut env: Env, raw: str) -> Step {
             .DefFn { def } => return Step.Output { text: anf_fn(def).format() }
             .Eval { expr } => return Step.Output { text: anf_expr(expr).format() }
             .Assign { name, expr } => return Step.Output { text: "# let $name\n${anf_expr(expr).format()}" }
+        }
+    }
+    if line.starts_with(":cfg ") {
+        let src = line[5..line.len()].trim()
+        if env.fns.get_view(src) is .Some(def) {
+            return Step.Output { text: cfg_fn(anf_fn(uniquify_fn(def))).format() }
+        }
+        let stmt = parse_with(src, env.arities()) catch {
+            err => return Step.Output { text: format_error(src, err) }
+        }
+        let _ = check_stmt(env.symbols(), stmt) catch {
+            err => return Step.Output { text: format_error(src, err) }
+        }
+        match uniquify_stmt(stmt) {
+            .DefFn { def } => return Step.Output { text: cfg_fn(anf_fn(def)).format() }
+            .Eval { expr } => return Step.Output { text: explicate_anf(anf_expr(expr)).format() }
+            .Assign { name, expr } => return Step.Output { text: "# let $name\n${explicate_anf(anf_expr(expr)).format()}" }
         }
     }
     if line.starts_with(":opt ") {
@@ -716,6 +733,36 @@ test "ANF pass flattens nested expressions into atomic operands" {
             assert text.contains("let tmp.1 = (- n.0 1)\n")
             assert text.contains("let tmp.2 = (fib tmp.1)\n")
             assert text.contains("(+ tmp.2 tmp.4)\n")
+        }
+        _ => assert false
+    }
+}
+
+test "CFG pass lowers ANF conditionals and join blocks into basic blocks" {
+    let env = Env {}
+
+    // Tail `if` in fib becomes 3 flat basic blocks (start, block_0, block_1).
+    let _ = eval_expr(mut env, "defn fib n if <= n 1 n + fib - n 1 fib - n 2")?
+    match eval_line(mut env, ":cfg fib") {
+        Step.Output { text } => {
+            assert text.contains("defn fib (n.0):\n")
+            assert text.contains("start:\n")
+            assert text.contains("if tmp.0 goto block_0 else goto block_1\n")
+            assert text.contains("block_0:\n    return n.0\n")
+            assert text.contains("block_1:\n")
+            assert text.contains("return (+ tmp.2 tmp.4)\n")
+        }
+        _ => assert false
+    }
+
+    // Nested `if` inside `+ 1 ...` creates a join block (`block_0`) reached by `goto block_0`!
+    let _ = eval_expr(mut env, "let x 5")?
+    match eval_line(mut env, ":cfg + 1 if < x 0 10 20") {
+        Step.Output { text } => {
+            assert text.contains("if tmp.0 goto block_1 else goto block_2\n")
+            assert text.contains("tmp.1 = 10\n  goto block_0\n")
+            assert text.contains("tmp.1 = 20\n  goto block_0\n")
+            assert text.contains("block_0:\n  return (+ 1 tmp.1)\n")
         }
         _ => assert false
     }
