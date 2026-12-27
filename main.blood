@@ -7,7 +7,7 @@ pub enum Step {
 }
 
 fn help_text() -> str {
-    "Sang — prefix language compiler & GC VM (Lex -> Parse -> Sema -> Uniquify -> ANF -> CFG -> ARM64)\n  Expressions:  + 2 2, \"hello\", [1 2 3], true, false, not == 1 2\n  Conditionals: if <= n 1 n + fib - n 1 fib - n 2   (ops: < > <= >= == != not)\n  Variables:    let x + 2 3   or   = x [1 2 3]   (built-ins: ans, pi, e, tau)\n  Functions:    defn sq x * x x   |   fn x * x x   |   call f x   |   (call f a b)\n  Strings/List: concat, len, cons, head, tail, nth, empty\n  Math:         neg, abs, sqrt, pow, min, max, sin, cos, tan, ln, log10, floor, ceil, round\n  Commands:     :ast  :type  :uniq  :anf  :cfg  :asm  :opt  :ir  :emit  :vars  :fns  :heap  :gc  :clear  :help  :quit\n"
+    "Sang — prefix language compiler & GC VM (Lex -> Parse -> Sema -> Uniquify -> ANF -> CFG -> ARM64 -> RegAlloc)\n  Expressions:  + 2 2, \"hello\", [1 2 3], true, false, not == 1 2\n  Conditionals: if <= n 1 n + fib - n 1 fib - n 2   (ops: < > <= >= == != not)\n  Variables:    let x + 2 3   or   = x [1 2 3]   (built-ins: ans, pi, e, tau)\n  Functions:    defn sq x * x x   |   fn x * x x   |   call f x   |   (call f a b)\n  Strings/List: concat, len, cons, head, tail, nth, empty\n  Math:         neg, abs, sqrt, pow, min, max, sin, cos, tan, ln, log10, floor, ceil, round\n  Commands:     :ast  :type  :uniq  :anf  :cfg  :asm  :regalloc  :opt  :ir  :emit  :vars  :fns  :heap  :gc  :clear  :help  :quit\n"
 }
 
 fn format_vars(env: Env) -> str {
@@ -183,6 +183,43 @@ pub fn eval_line(mut env: Env, raw: str) -> Step {
             }
         }
         return Step.Output { text: af.format() }
+    }
+    if line.starts_with(":regalloc ") {
+        let src = line[10..line.len()].trim()
+        if env.fns.get_view(src) is .Some(def) {
+            let cf = cfg_fn(anf_fn(uniquify_fn(def)))
+            let af = select_instructions(cf.name, cf.params, cf.graph) catch {
+                err => return Step.Output { text: format_error(src, err) }
+            }
+            return Step.Output { text: allocate_registers(af).format() }
+        }
+        let stmt = parse_with(src, env.arities()) catch {
+            err => return Step.Output { text: format_error(src, err) }
+        }
+        let _ = check_stmt(env.symbols(), stmt) catch {
+            err => return Step.Output { text: format_error(src, err) }
+        }
+        let af = match uniquify_stmt(stmt) {
+            .DefFn { def } => {
+                let cf = cfg_fn(anf_fn(def))
+                select_instructions(cf.name, cf.params, cf.graph) catch {
+                    err => return Step.Output { text: format_error(src, err) }
+                }
+            }
+            .Eval { expr } => {
+                let g = explicate_anf(anf_expr(expr))
+                select_instructions("entry", [], g) catch {
+                    err => return Step.Output { text: format_error(src, err) }
+                }
+            }
+            .Assign { name, expr } => {
+                let g = explicate_anf(anf_expr(expr))
+                select_instructions(name, [], g) catch {
+                    err => return Step.Output { text: format_error(src, err) }
+                }
+            }
+        }
+        return Step.Output { text: allocate_registers(af).format() }
     }
     if line.starts_with(":opt ") {
         let src = line[5..line.len()].trim()
@@ -830,6 +867,34 @@ test "ARM64 instruction selection lowers CFG to pseudo-ARM64" {
         }
         _ => assert false
     }
+}
+
+test "register allocator colors fib into ARM64 registers with zero spills" {
+    let env = Env {}
+    let _ = eval_expr(mut env, "defn fib n if <= n 1 n + fib - n 1 fib - n 2")?
+
+    let .Some(def) = env.fns.get_cloned("fib") else { assert false }
+    let cf = cfg_fn(anf_fn(uniquify_fn(def)))
+    let af = select_instructions(cf.name, cf.params, cf.graph)?
+    let ra = allocate_registers(af)
+
+    // Zero spills; n.0 and tmp.2 survive `bl _sang_fib` so both get distinct callee-saved regs!
+    assert ra.spill_count == 0
+    assert ra.callee_saved_used.len() == 2
+    let n_home = ra.assignment.get_cloned("n.0")
+    let t2_home = ra.assignment.get_cloned("tmp.2")
+    assert n_home != t2_home
+    assert n_home == .Some(Operand.Reg { name: "d8" }) || n_home == .Some(Operand.Reg { name: "d9" })
+    assert t2_home == .Some(Operand.Reg { name: "d8" }) || t2_home == .Some(Operand.Reg { name: "d9" })
+
+    // tmp.1 and tmp.3 are never live simultaneously and not live across calls -> caller-saved!
+    assert ra.assignment.get_cloned("tmp.1") == .Some(Operand.Reg { name: "d16" })
+    assert ra.assignment.get_cloned("tmp.3") == .Some(Operand.Reg { name: "d16" })
+
+    // Output contains no remaining virtual variables.
+    let txt = ra.format()
+    assert txt.contains("fsub d16,")
+    assert txt.contains("spills: 0\n")
 }
 
 test "repl session with :type, :ir, and recursion" {

@@ -1,0 +1,473 @@
+namespace sang
+
+// Essentials of Compilation — Pass 5: allocate_registers (Graph-Coloring).
+// 5a. uncover_live: backward dataflow liveness analysis across CFG blocks.
+// 5b. build_interference: conflict edges + caller-saved constraints across `bl`.
+// 5c. color_graph (DSATUR) + assign_homes: map virtual vars to ARM64 regs or stack.
+
+// AAPCS64 floating-point register palette:
+//   colors 0..8  -> caller-saved d16..d23 (no prologue save/restore needed)
+//   colors 8..16 -> callee-saved d8..d15  (survive `bl` calls; saved in prologue)
+//   colors 16..  -> stack spill slots [sp, #offset]
+// (d0..d7 are ABI arg/return regs; d28..d31 are reserved scratch regs for Pass 6.)
+
+const NUM_CALLER_SAVED: u64 = 8
+const NUM_TOTAL_REGS: u64 = 16
+
+fn color_to_operand(color: u64) -> Operand {
+    if color < NUM_CALLER_SAVED {
+        let reg_num = 16 + color
+        Operand.Reg { name: "d$reg_num" }
+    } else if color < NUM_TOTAL_REGS {
+        let reg_num = 8 + (color - NUM_CALLER_SAVED)
+        Operand.Reg { name: "d$reg_num" }
+    } else {
+        let slot = (color - NUM_TOTAL_REGS).to_i64()
+        Operand.Stack { offset: slot * 8 }
+    }
+}
+
+fn push_var(mut out: Vec<str>, op: Operand) {
+    if op is .Var { name } {
+        out.push(name.clone())
+    }
+}
+
+fn instr_reads(instr: Instr) -> Vec<str> {
+    let out: Vec<str> = []
+    match instr {
+        .Fmov { src, .. } => push_var(mut out, src)
+        .Fneg { src, .. } => push_var(mut out, src)
+        .Not { src, .. } => push_var(mut out, src)
+        .Fadd { lhs, rhs, .. } => {
+            push_var(mut out, lhs)
+            push_var(mut out, rhs)
+        }
+        .Fsub { lhs, rhs, .. } => {
+            push_var(mut out, lhs)
+            push_var(mut out, rhs)
+        }
+        .Fmul { lhs, rhs, .. } => {
+            push_var(mut out, lhs)
+            push_var(mut out, rhs)
+        }
+        .Fdiv { lhs, rhs, .. } => {
+            push_var(mut out, lhs)
+            push_var(mut out, rhs)
+        }
+        .Fcmp { lhs, rhs } => {
+            push_var(mut out, lhs)
+            push_var(mut out, rhs)
+        }
+        .Cbnz { cond, .. } => push_var(mut out, cond)
+        .Cset { .. } | .Call { .. } | .B { .. } => {}
+    }
+    out
+}
+
+fn instr_writes(instr: Instr) -> Vec<str> {
+    let out: Vec<str> = []
+    match instr {
+        .Fmov { dst, .. } => push_var(mut out, dst)
+        .Fneg { dst, .. } => push_var(mut out, dst)
+        .Not { dst, .. } => push_var(mut out, dst)
+        .Fadd { dst, .. } => push_var(mut out, dst)
+        .Fsub { dst, .. } => push_var(mut out, dst)
+        .Fmul { dst, .. } => push_var(mut out, dst)
+        .Fdiv { dst, .. } => push_var(mut out, dst)
+        .Cset { dst, .. } => push_var(mut out, dst)
+        .Fcmp { .. } | .Call { .. } | .Cbnz { .. } | .B { .. } => {}
+    }
+    out
+}
+
+fn block_successors(blk: AsmBlock) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..blk.instrs.len() {
+        match blk.instrs[i] {
+            .Cbnz { target, .. } => out.push(target.clone())
+            .B { target } => out.push(target.clone())
+            _ => {}
+        }
+    }
+    out
+}
+
+fn set_union_into(mut dst: Set<str>, src: Set<str>) -> bool {
+    let changed = false
+    let items = src.items_view()
+    for i in 0..items.len() {
+        if dst.insert(items[i].clone()) {
+            changed = true
+        }
+    }
+    changed
+}
+
+// Step 5a: iterative backward dataflow liveness analysis.
+// Returns `live_after[block_idx][instr_idx]` = set of vars live immediately after that instruction.
+fn uncover_live(f: AsmFn) -> Vec<Vec<Set<str>>> {
+    let n = f.blocks.len()
+    let live_in: Map<str, Set<str>> = Map.new()
+    for i in 0..n {
+        live_in.insert(f.blocks[i].label.clone(), Set.new())
+    }
+
+    // Iterate to fixed point across CFG edges.
+    let changed = true
+    while changed {
+        changed = false
+        let bi = n
+        while bi > 0 {
+            bi -= 1
+            let blk = f.blocks[bi]
+            let cur: Set<str> = Set.new()
+            let succs = block_successors(blk)
+            for s in 0..succs.len() {
+                if live_in.get_view(succs[s]) is .Some(s_in) {
+                    let _ = set_union_into(mut cur, s_in.clone())
+                }
+            }
+
+            let ii = blk.instrs.len()
+            while ii > 0 {
+                ii -= 1
+                let instr = blk.instrs[ii]
+                let writes = instr_writes(instr)
+                for w in 0..writes.len() {
+                    let _ = cur.remove(writes[w])
+                }
+                let reads = instr_reads(instr)
+                for r in 0..reads.len() {
+                    let _ = cur.insert(reads[r].clone())
+                }
+            }
+
+            if live_in.get_view(blk.label) is .Some(prev) {
+                if cur.len() != prev.len() {
+                    changed = true
+                    live_in.insert(blk.label.clone(), cur)
+                }
+            }
+        }
+    }
+
+    // Record exact live-after set for every instruction in every block.
+    let all_live_after: Vec<Vec<Set<str>>> = []
+    for bi in 0..n {
+        let blk = f.blocks[bi]
+        let cur: Set<str> = Set.new()
+        let succs = block_successors(blk)
+        for s in 0..succs.len() {
+            if live_in.get_view(succs[s]) is .Some(s_in) {
+                let _ = set_union_into(mut cur, s_in.clone())
+            }
+        }
+
+        let m = blk.instrs.len()
+        let rev: Vec<Set<str>> = []
+        let ii = m
+        while ii > 0 {
+            ii -= 1
+            rev.push(cur.clone())
+            let instr = blk.instrs[ii]
+            let writes = instr_writes(instr)
+            for w in 0..writes.len() {
+                let _ = cur.remove(writes[w])
+            }
+            let reads = instr_reads(instr)
+            for r in 0..reads.len() {
+                let _ = cur.insert(reads[r].clone())
+            }
+        }
+
+        let fwd: Vec<Set<str>> = []
+        let k = rev.len()
+        while k > 0 {
+            k -= 1
+            fwd.push(rev[k].clone())
+        }
+        all_live_after.push(fwd)
+    }
+    all_live_after
+}
+
+fn collect_all_vars(f: AsmFn) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for i in 0..f.params.len() {
+        let p = f.params[i]
+        if seen.insert(p.clone()) {
+            out.push(p.clone())
+        }
+    }
+    for bi in 0..f.blocks.len() {
+        let blk = f.blocks[bi]
+        for ii in 0..blk.instrs.len() {
+            let writes = instr_writes(blk.instrs[ii])
+            for w in 0..writes.len() {
+                if seen.insert(writes[w].clone()) {
+                    out.push(writes[w].clone())
+                }
+            }
+            let reads = instr_reads(blk.instrs[ii])
+            for r in 0..reads.len() {
+                if seen.insert(reads[r].clone()) {
+                    out.push(reads[r].clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+fn add_edge(mut adj: Map<str, Set<str>>, u: str, v: str) {
+    if u == v {
+        return
+    }
+    let su = if adj.get_cloned(u) is .Some(s) { s } else { Set.new() }
+    let _ = su.insert(v.clone())
+    adj.insert(u.clone(), su)
+
+    let sv = if adj.get_cloned(v) is .Some(s) { s } else { Set.new() }
+    let _ = sv.insert(u.clone())
+    adj.insert(v.clone(), sv)
+}
+
+// Step 5b: build interference graph + caller-saved constraints across calls.
+fn build_interference(f: AsmFn, vars: Vec<str>, live_after: Vec<Vec<Set<str>>>) -> (Map<str, Set<str>>, Set<str>) {
+    let adj: Map<str, Set<str>> = Map.new()
+    for i in 0..vars.len() {
+        adj.insert(vars[i].clone(), Set.new())
+    }
+    let live_across_call: Set<str> = Set.new()
+
+    for bi in 0..f.blocks.len() {
+        let blk = f.blocks[bi]
+        for ii in 0..blk.instrs.len() {
+            let instr = blk.instrs[ii]
+            let live = live_after[bi][ii]
+            let live_items = live.items_view()
+
+            match instr {
+                .Call { .. } => {
+                    // Every variable live across a `bl` call cannot live in a caller-saved register.
+                    for k in 0..live_items.len() {
+                        let _ = live_across_call.insert(live_items[k].clone())
+                    }
+                }
+                .Fmov { dst, src } => {
+                    // Move bias: `fmov d, s` interferes with live vars except `d` and `s`.
+                    if dst is .Var { name: d } {
+                        for k in 0..live_items.len() {
+                            let v = live_items[k]
+                            let is_src = src is .Var { name: s } && s == v
+                            if v != d && !is_src {
+                                add_edge(mut adj, d, v)
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    let writes = instr_writes(instr)
+                    for w in 0..writes.len() {
+                        let d = writes[w]
+                        for k in 0..live_items.len() {
+                            add_edge(mut adj, d, live_items[k])
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (adj, live_across_call)
+}
+
+// Step 5c: DSATUR graph coloring.
+fn color_graph(vars: Vec<str>, adj: Map<str, Set<str>>, live_across_call: Set<str>) -> Map<str, u64> {
+    let colors: Map<str, u64> = Map.new()
+    let sat: Map<str, Set<u64>> = Map.new()
+
+    for i in 0..vars.len() {
+        let v = vars[i]
+        let s: Set<u64> = Set.new()
+        if live_across_call.contains(v) {
+            // Forbid caller-saved colors 0..8.
+            for c in 0..NUM_CALLER_SAVED {
+                let _ = s.insert(c)
+            }
+        }
+        sat.insert(v.clone(), s)
+    }
+
+    let remaining = vars.len()
+    while remaining > 0 {
+        // Pick uncolored vertex with highest saturation (tie-break by order).
+        let best_idx: u64 = 0
+        let best_sat: u64 = 0
+        let found = false
+        for i in 0..vars.len() {
+            let v = vars[i]
+            if colors.contains(v) {
+                continue
+            }
+            let sz = if sat.get_view(v) is .Some(sv) { sv.len() } else { 0 }
+            if !found || sz > best_sat {
+                best_idx = i
+                best_sat = sz
+                found = true
+            }
+        }
+        if !found {
+            break
+        }
+
+        let v = vars[best_idx]
+        let blocked = if sat.get_cloned(v) is .Some(sv) { sv } else { Set.new() }
+        let chosen: u64 = 0
+        while blocked.contains(chosen) {
+            chosen += 1
+        }
+        colors.insert(v.clone(), chosen)
+
+        if adj.get_view(v) is .Some(neighbors) {
+            let nbs = neighbors.items_view()
+            for j in 0..nbs.len() {
+                let nb = nbs[j]
+                if !colors.contains(nb) {
+                    let nb_sat = if sat.get_cloned(nb) is .Some(s) { s } else { Set.new() }
+                    let _ = nb_sat.insert(chosen)
+                    sat.insert(nb.clone(), nb_sat)
+                }
+            }
+        }
+        remaining -= 1
+    }
+
+    colors
+}
+
+fn rewrite_operand(op: Operand, homes: Map<str, Operand>) -> Operand {
+    if op is .Var { name } {
+        if homes.get_cloned(name) is .Some(h) {
+            return h
+        }
+    }
+    op.clone()
+}
+
+fn rewrite_instr(instr: Instr, homes: Map<str, Operand>) -> Instr {
+    match instr {
+        .Fmov { dst, src } => Instr.Fmov { dst: rewrite_operand(dst, homes), src: rewrite_operand(src, homes) }
+        .Fneg { dst, src } => Instr.Fneg { dst: rewrite_operand(dst, homes), src: rewrite_operand(src, homes) }
+        .Not { dst, src } => Instr.Not { dst: rewrite_operand(dst, homes), src: rewrite_operand(src, homes) }
+        .Fadd { dst, lhs, rhs } => Instr.Fadd {
+            dst: rewrite_operand(dst, homes)
+            lhs: rewrite_operand(lhs, homes)
+            rhs: rewrite_operand(rhs, homes)
+        }
+        .Fsub { dst, lhs, rhs } => Instr.Fsub {
+            dst: rewrite_operand(dst, homes)
+            lhs: rewrite_operand(lhs, homes)
+            rhs: rewrite_operand(rhs, homes)
+        }
+        .Fmul { dst, lhs, rhs } => Instr.Fmul {
+            dst: rewrite_operand(dst, homes)
+            lhs: rewrite_operand(lhs, homes)
+            rhs: rewrite_operand(rhs, homes)
+        }
+        .Fdiv { dst, lhs, rhs } => Instr.Fdiv {
+            dst: rewrite_operand(dst, homes)
+            lhs: rewrite_operand(lhs, homes)
+            rhs: rewrite_operand(rhs, homes)
+        }
+        .Fcmp { lhs, rhs } => Instr.Fcmp {
+            lhs: rewrite_operand(lhs, homes)
+            rhs: rewrite_operand(rhs, homes)
+        }
+        .Cset { dst, cc } => Instr.Cset { dst: rewrite_operand(dst, homes), cc }
+        .Cbnz { cond, target } => Instr.Cbnz { cond: rewrite_operand(cond, homes), target: target.clone() }
+        .Call { label, arity } => Instr.Call { label: label.clone(), arity }
+        .B { target } => Instr.B { target: target.clone() }
+    }
+}
+
+pub struct RegAllocResult {
+    pub func: AsmFn
+    pub assignment: Map<str, Operand>
+    pub callee_saved_used: Vec<str>
+    pub spill_count: u64
+}
+
+pub fn allocate_registers(f: AsmFn) -> RegAllocResult {
+    let vars = collect_all_vars(f)
+    let live_after = uncover_live(f)
+    let (adj, live_across_call) = build_interference(f, vars, live_after)
+    let colors = color_graph(vars, adj, live_across_call)
+
+    let homes: Map<str, Operand> = Map.new()
+    let callee_seen: Set<str> = Set.new()
+    let callee_saved_used: Vec<str> = []
+    let max_spill: u64 = 0
+
+    for i in 0..vars.len() {
+        let v = vars[i]
+        let c = if colors.lookup(v) is .Some(col) { col } else { 0 }
+        let home = color_to_operand(c)
+        if c >= NUM_CALLER_SAVED && c < NUM_TOTAL_REGS {
+            if home is .Reg { name } {
+                if callee_seen.insert(name.clone()) {
+                    callee_saved_used.push(name.clone())
+                }
+            }
+        } else if c >= NUM_TOTAL_REGS {
+            let spills = (c - NUM_TOTAL_REGS) + 1
+            if spills > max_spill {
+                max_spill = spills
+            }
+        }
+        homes.insert(v.clone(), home)
+    }
+
+    let new_blocks: Vec<AsmBlock> = []
+    for bi in 0..f.blocks.len() {
+        let blk = f.blocks[bi]
+        let new_instrs: Vec<Instr> = []
+        for ii in 0..blk.instrs.len() {
+            let rw = rewrite_instr(blk.instrs[ii], homes)
+            // Drop trivial self-moves (`fmov d8, d8`).
+            if rw is .Fmov { dst, src } && dst == src {
+                continue
+            }
+            new_instrs.push(rw)
+        }
+        new_blocks.push(AsmBlock { label: blk.label.clone(), instrs: new_instrs })
+    }
+
+    RegAllocResult {
+        func: AsmFn { name: f.name.clone(), params: f.params.clone(), blocks: new_blocks }
+        assignment: homes
+        callee_saved_used
+        spill_count: max_spill
+    }
+}
+
+pub fn RegAllocResult.format(r: RegAllocResult) -> str {
+    let out = "; register assignment:\n"
+    let keys = r.assignment.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if r.assignment.get_view(k) is .Some(h) {
+            out.push(";   $k -> ${h.format()}\n")
+        }
+    }
+    out.push("; callee-saved: [")
+    for i in 0..r.callee_saved_used.len() {
+        if i > 0 { out.push(", ") }
+        out.push(r.callee_saved_used[i])
+    }
+    out.push("], spills: ${r.spill_count}\n")
+    out.push(r.func.format())
+    out
+}
