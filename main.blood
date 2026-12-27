@@ -7,7 +7,7 @@ pub enum Step {
 }
 
 fn help_text() -> str {
-    "Sang — prefix language compiler & GC VM (Lex -> Parse -> Sema -> Opt -> IR -> VM / C)\n  Expressions:  + 2 2, \"hello\", [1 2 3], true, false, not == 1 2\n  Conditionals: if <= n 1 n + fib - n 1 fib - n 2   (ops: < > <= >= == != not)\n  Variables:    let x + 2 3   or   = x [1 2 3]   (built-ins: ans, pi, e, tau)\n  Functions:    defn sq x * x x   |   fn x * x x   |   call f x   |   (call f a b)\n  Strings/List: concat, len, cons, head, tail, nth, empty\n  Math:         neg, abs, sqrt, pow, min, max, sin, cos, tan, ln, log10, floor, ceil, round\n  Commands:     :ast  :type  :opt  :ir  :emit  :vars  :fns  :heap  :gc  :clear  :help  :quit\n"
+    "Sang — prefix language compiler & GC VM (Lex -> Parse -> Sema -> Uniquify -> Opt -> IR -> VM / C)\n  Expressions:  + 2 2, \"hello\", [1 2 3], true, false, not == 1 2\n  Conditionals: if <= n 1 n + fib - n 1 fib - n 2   (ops: < > <= >= == != not)\n  Variables:    let x + 2 3   or   = x [1 2 3]   (built-ins: ans, pi, e, tau)\n  Functions:    defn sq x * x x   |   fn x * x x   |   call f x   |   (call f a b)\n  Strings/List: concat, len, cons, head, tail, nth, empty\n  Math:         neg, abs, sqrt, pow, min, max, sin, cos, tan, ln, log10, floor, ceil, round\n  Commands:     :ast  :type  :uniq  :opt  :ir  :emit  :vars  :fns  :heap  :gc  :clear  :help  :quit\n"
 }
 
 fn format_vars(env: Env) -> str {
@@ -99,6 +99,19 @@ pub fn eval_line(mut env: Env, raw: str) -> Step {
             .Fn { sig } => "Fn/${sig.params.len()} -> ${sig.ret.name()}"
         }
         return Step.Output { text: "$desc\n" }
+    }
+    if line.starts_with(":uniq ") {
+        let src = line[6..line.len()].trim()
+        if env.fns.get_view(src) is .Some(def) {
+            return Step.Output { text: "${uniquify_fn(def).format()}\n" }
+        }
+        let stmt = parse_with(src, env.arities()) catch {
+            err => return Step.Output { text: format_error(src, err) }
+        }
+        let _ = check_stmt(env.symbols(), stmt) catch {
+            err => return Step.Output { text: format_error(src, err) }
+        }
+        return Step.Output { text: "${uniquify_stmt(stmt).format()}\n" }
     }
     if line.starts_with(":opt ") {
         let src = line[5..line.len()].trim()
@@ -622,6 +635,47 @@ test "tail-call optimization runs deep recursion in O(1) stack" {
     let _ = eval_expr(mut env, "defn bad n + 1 bad n")?
     match eval_line(mut env, "bad 0") {
         Step.Output { text } => assert text.contains("recursion depth limit")
+        _ => assert false
+    }
+}
+
+test "uniquify pass renames shadowed variables uniquely" {
+    let env = Env {}
+
+    // Shadowed parameter `x` inside nested lambda gets distinct names x.0 and x.1.
+    match eval_line(mut env, ":uniq defn shadow x + x call fn x * x 2 5") {
+        Step.Output { text } => {
+            assert text == "(defn shadow (x.0) (+ x.0 (call (fn (x.1) (* x.1 2)) 5)))\n"
+        }
+        _ => assert false
+    }
+
+    // Same variable read multiple times in one scope shares the same unique name.
+    match eval_line(mut env, ":uniq defn sq x * x x") {
+        Step.Output { text } => {
+            assert text == "(defn sq (x.0) (* x.0 x.0))\n"
+        }
+        _ => assert false
+    }
+
+    // Defining and running `shadow` preserves exact semantics!
+    let _ = eval_expr(mut env, "defn shadow x + x call fn x * x 2 5")?
+    assert eval_expr(mut env, "shadow 10")? == Value.Num { value: 20.0 }
+
+    // `:uniq <fn_name>` works on already-defined functions too.
+    match eval_line(mut env, ":uniq shadow") {
+        Step.Output { text } => {
+            assert text == "(defn shadow (x.0) (+ x.0 (call (fn (x.1) (* x.1 2)) 5)))\n"
+        }
+        _ => assert false
+    }
+
+    // Globals (`pi`, user vars) are NOT renamed.
+    let _ = eval_expr(mut env, "let g 3")?
+    match eval_line(mut env, ":uniq defn add_g x + x g") {
+        Step.Output { text } => {
+            assert text == "(defn add_g (x.0) (+ x.0 g))\n"
+        }
         _ => assert false
     }
 }

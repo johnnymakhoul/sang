@@ -307,7 +307,8 @@ pub enum EvalOutcome {
 }
 
 pub fn eval_stmt(mut env: Env, stmt: Stmt, checked: CheckedStmt) -> EvalOutcome fails { EvalError } {
-    let opt = optimize_stmt(stmt)
+    let uniq = uniquify_stmt(stmt)
+    let opt = optimize_stmt(uniq)
     match opt {
         .Eval { expr } => {
             let chunk = compile_expr(expr)
@@ -331,7 +332,11 @@ pub fn eval_stmt(mut env: Env, stmt: Stmt, checked: CheckedStmt) -> EvalOutcome 
             }
             let ret = sig.ret
             let compiled = compile_fn(def)
-            env.fns.insert(name.clone(), def.clone())
+            let orig_def = match stmt {
+                .DefFn { def: orig } => orig.clone()
+                _ => def.clone()
+            }
+            env.fns.insert(name.clone(), orig_def)
             env.fn_sigs.insert(name.clone(), sig)
             env.compiled_fns.insert(name.clone(), compiled)
             EvalOutcome.Defined { name, arity, ret }

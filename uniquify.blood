@@ -1,0 +1,108 @@
+namespace sang
+
+// Essentials of Compilation — Pass 1: uniquify (alpha-renaming).
+// Assigns every local parameter/binding a globally unique name (`x.0`, `x.1`, ...)
+// so later compiler passes never need to handle lexical scoping or shadowing.
+
+@derive(Copy)
+struct UniqState {
+    next_id: u64 = 0
+}
+
+fn fresh_name(mut st: UniqState, base: str) -> str {
+    let id = st.next_id
+    st.next_id += 1
+    "$base.$id"
+}
+
+fn uniquify_expr(move expr: Expr, renames: Map<str, str>, mut st: UniqState) -> Expr {
+    match move expr {
+        .Num { value, span } => Expr.Num { value, span }
+        .Bool { value, span } => Expr.Bool { value, span }
+        .Str { value, span } => Expr.Str { value, span }
+        .Var { name, span } => {
+            if renames.lookup(name) is .Some(unique) {
+                Expr.Var { name: unique, span }
+            } else {
+                Expr.Var { name, span }
+            }
+        }
+        .List { items, span } => {
+            let out: Vec<Expr> = []
+            for i in 0..items.len() {
+                out.push(uniquify_expr(items[i].clone(), renames, mut st))
+            }
+            Expr.List { items: out, span }
+        }
+        .Unary { op, arg, span } => {
+            Expr.Unary { op, arg: uniquify_expr(move arg, renames, mut st), span }
+        }
+        .Binary { op, left, right, span } => {
+            let l = uniquify_expr(move left, renames, mut st)
+            let r = uniquify_expr(move right, renames, mut st)
+            Expr.Binary { op, left: l, right: r, span }
+        }
+        .If { cond, then_br, else_br, span } => {
+            let c = uniquify_expr(move cond, renames, mut st)
+            let t = uniquify_expr(move then_br, renames, mut st)
+            let e = uniquify_expr(move else_br, renames, mut st)
+            Expr.If { cond: c, then_br: t, else_br: e, span }
+        }
+        .Call { name, args, span } => {
+            let out: Vec<Expr> = []
+            for i in 0..args.len() {
+                out.push(uniquify_expr(args[i].clone(), renames, mut st))
+            }
+            Expr.Call { name, args: out, span }
+        }
+        .CallExpr { callee, args, span } => {
+            let c = uniquify_expr(move callee, renames, mut st)
+            let out: Vec<Expr> = []
+            for i in 0..args.len() {
+                out.push(uniquify_expr(args[i].clone(), renames, mut st))
+            }
+            Expr.CallExpr { callee: c, args: out, span }
+        }
+        .Lambda { params, param_spans, body, span } => {
+            let inner = renames.clone()
+            let new_params: Vec<str> = []
+            for i in 0..params.len() {
+                let p = params[i]
+                let u = fresh_name(mut st, p)
+                inner.insert(p.clone(), u.clone())
+                new_params.push(u)
+            }
+            let new_body = uniquify_expr(move body, inner, mut st)
+            Expr.Lambda { params: new_params, param_spans, body: new_body, span }
+        }
+    }
+}
+
+pub fn uniquify_fn(def: FnDef) -> FnDef {
+    let st = UniqState {}
+    let renames: Map<str, str> = Map.new()
+    let new_params: Vec<str> = []
+    for i in 0..def.params.len() {
+        let p = def.params[i]
+        let u = fresh_name(mut st, p)
+        renames.insert(p.clone(), u.clone())
+        new_params.push(u)
+    }
+    let new_body = uniquify_expr(def.body.clone(), renames, mut st)
+    FnDef {
+        name: def.name.clone()
+        name_span: def.name_span
+        params: new_params
+        param_spans: def.param_spans.clone()
+        body: new_body
+    }
+}
+
+pub fn uniquify_stmt(stmt: Stmt) -> Stmt {
+    let st = UniqState {}
+    match stmt {
+        .Eval { expr } => Stmt.Eval { expr: uniquify_expr(expr.clone(), Map.new(), mut st) }
+        .Assign { name, expr } => Stmt.Assign { name: name.clone(), expr: uniquify_expr(expr.clone(), Map.new(), mut st) }
+        .DefFn { def } => Stmt.DefFn { def: uniquify_fn(def) }
+    }
+}
