@@ -1,0 +1,279 @@
+namespace sang
+
+// Essentials of Compilation — Pass 4: select_instructions (Pseudo-ARM64).
+// Lowers CFG BasicBlocks into Apple Silicon ARM64 instructions using virtual
+// variable operands (`n.0`, `tmp.0`, ...) prior to register allocation (Pass 5).
+
+@derive(Copy, Eq, Show)
+pub enum CondCode {
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+}
+
+pub fn CondCode.asm_name(cc: CondCode) -> str {
+    match cc {
+        .Eq => "eq"
+        .Ne => "ne"
+        .Lt => "lt"
+        .Le => "le"
+        .Gt => "gt"
+        .Ge => "ge"
+    }
+}
+
+@derive(Eq)
+pub enum Operand {
+    Reg { name: str }
+    Var { name: str }
+    ImmF64 { value: f64 }
+    ImmBool { value: bool }
+    Global { name: str }
+    Stack { offset: i64 }
+}
+
+pub fn Operand.format(op: Operand) -> str {
+    match op {
+        .Reg { name } => name.clone()
+        .Var { name } => name.clone()
+        .ImmF64 { value } => "#${c_float(value)}"
+        .ImmBool { value } => if value { "#1" } else { "#0" }
+        .Global { name } => "@$name"
+        .Stack { offset } => "[sp, #$offset]"
+    }
+}
+
+@derive(Eq)
+pub enum Instr {
+    Fmov { dst: Operand, src: Operand }
+    Fneg { dst: Operand, src: Operand }
+    Fadd { dst: Operand, lhs: Operand, rhs: Operand }
+    Fsub { dst: Operand, lhs: Operand, rhs: Operand }
+    Fmul { dst: Operand, lhs: Operand, rhs: Operand }
+    Fdiv { dst: Operand, lhs: Operand, rhs: Operand }
+    Fcmp { lhs: Operand, rhs: Operand }
+    Cset { dst: Operand, cc: CondCode }
+    Not { dst: Operand, src: Operand }
+    Call { label: str, arity: u64 }
+    Cbnz { cond: Operand, target: str }
+    B { target: str }
+}
+
+pub fn Instr.format(instr: Instr) -> str {
+    match instr {
+        .Fmov { dst, src } => "fmov ${dst.format()}, ${src.format()}"
+        .Fneg { dst, src } => "fneg ${dst.format()}, ${src.format()}"
+        .Fadd { dst, lhs, rhs } => "fadd ${dst.format()}, ${lhs.format()}, ${rhs.format()}"
+        .Fsub { dst, lhs, rhs } => "fsub ${dst.format()}, ${lhs.format()}, ${rhs.format()}"
+        .Fmul { dst, lhs, rhs } => "fmul ${dst.format()}, ${lhs.format()}, ${rhs.format()}"
+        .Fdiv { dst, lhs, rhs } => "fdiv ${dst.format()}, ${lhs.format()}, ${rhs.format()}"
+        .Fcmp { lhs, rhs } => "fcmp ${lhs.format()}, ${rhs.format()}"
+        .Cset { dst, cc } => "cset ${dst.format()}, ${cc.asm_name()}"
+        .Not { dst, src } => "not ${dst.format()}, ${src.format()}"
+        .Call { label, .. } => "bl $label"
+        .Cbnz { cond, target } => "cbnz ${cond.format()}, L_$target"
+        .B { target } => "b L_$target"
+    }
+}
+
+@derive(Eq)
+pub struct AsmBlock {
+    pub label: str
+    pub instrs: Vec<Instr> = []
+}
+
+@derive(Eq)
+pub struct AsmFn {
+    pub name: str
+    pub params: Vec<str>
+    pub blocks: Vec<AsmBlock> = []
+}
+
+fn select_atom(atom: Atom, locals: Set<str>) -> Operand fails { EvalError } {
+    match atom {
+        .Num { value } => Operand.ImmF64 { value }
+        .Bool { value } => Operand.ImmBool { value }
+        .Str { .. } => fail EvalError { msg: "ARM64 codegen supports Num/Bool programs (strings run on the Sang VM)" }
+        .Var { name } => {
+            if locals.contains(name) {
+                Operand.Var { name: name.clone() }
+            } else {
+                Operand.Global { name: name.clone() }
+            }
+        }
+    }
+}
+
+fn asm_call_symbol(name: str) -> str fails { EvalError } {
+    if name == "concat" || name == "len" || name == "cons" || name == "head" || name == "tail" || name == "nth" || name == "empty" {
+        fail EvalError { msg: "ARM64 codegen does not support heap built-in '$name' (run on the Sang VM)" }
+    }
+    if name == "abs" { "_fabs" }
+    else if name == "ln" { "_log" }
+    else if name == "min" { "_fmin" }
+    else if name == "max" { "_fmax" }
+    else if builtin_arity(name).is_some() { "_$name" }
+    else { "_sang_$name" }
+}
+
+fn select_rhs(mut out: Vec<Instr>, dst: Operand, rhs: CfgRhs, locals: Set<str>) fails { EvalError } {
+    match rhs {
+        .Atom { atom } => {
+            out.push(Instr.Fmov { dst: dst.clone(), src: select_atom(atom, locals)? })
+        }
+        .Unary { op, arg } => {
+            let a = select_atom(arg, locals)?
+            match op {
+                .Neg => out.push(Instr.Fneg { dst: dst.clone(), src: a })
+                .Not => out.push(Instr.Not { dst: dst.clone(), src: a })
+            }
+        }
+        .Binary { op, left, right } => {
+            let l = select_atom(left, locals)?
+            let r = select_atom(right, locals)?
+            match op {
+                .Add => out.push(Instr.Fadd { dst: dst.clone(), lhs: l, rhs: r })
+                .Sub => out.push(Instr.Fsub { dst: dst.clone(), lhs: l, rhs: r })
+                .Mul => out.push(Instr.Fmul { dst: dst.clone(), lhs: l, rhs: r })
+                .Div => out.push(Instr.Fdiv { dst: dst.clone(), lhs: l, rhs: r })
+                .Mod => {
+                    out.push(Instr.Fmov { dst: Operand.Reg { name: "d0" }, src: l })
+                    out.push(Instr.Fmov { dst: Operand.Reg { name: "d1" }, src: r })
+                    out.push(Instr.Call { label: "_fmod", arity: 2 })
+                    if dst != (Operand.Reg { name: "d0" }) {
+                        out.push(Instr.Fmov { dst: dst.clone(), src: Operand.Reg { name: "d0" } })
+                    }
+                }
+                .Pow => {
+                    out.push(Instr.Fmov { dst: Operand.Reg { name: "d0" }, src: l })
+                    out.push(Instr.Fmov { dst: Operand.Reg { name: "d1" }, src: r })
+                    out.push(Instr.Call { label: "_pow", arity: 2 })
+                    if dst != (Operand.Reg { name: "d0" }) {
+                        out.push(Instr.Fmov { dst: dst.clone(), src: Operand.Reg { name: "d0" } })
+                    }
+                }
+                .Lt => {
+                    out.push(Instr.Fcmp { lhs: l, rhs: r })
+                    out.push(Instr.Cset { dst: dst.clone(), cc: .Lt })
+                }
+                .Le => {
+                    out.push(Instr.Fcmp { lhs: l, rhs: r })
+                    out.push(Instr.Cset { dst: dst.clone(), cc: .Le })
+                }
+                .Gt => {
+                    out.push(Instr.Fcmp { lhs: l, rhs: r })
+                    out.push(Instr.Cset { dst: dst.clone(), cc: .Gt })
+                }
+                .Ge => {
+                    out.push(Instr.Fcmp { lhs: l, rhs: r })
+                    out.push(Instr.Cset { dst: dst.clone(), cc: .Ge })
+                }
+                .Eq => {
+                    out.push(Instr.Fcmp { lhs: l, rhs: r })
+                    out.push(Instr.Cset { dst: dst.clone(), cc: .Eq })
+                }
+                .Ne => {
+                    out.push(Instr.Fcmp { lhs: l, rhs: r })
+                    out.push(Instr.Cset { dst: dst.clone(), cc: .Ne })
+                }
+            }
+        }
+        .Call { name, args } => {
+            if args.len() > 8 {
+                fail EvalError { msg: "ARM64 ABI supports up to 8 register arguments" }
+            }
+            for i in 0..args.len() {
+                out.push(Instr.Fmov {
+                    dst: Operand.Reg { name: "d$i" }
+                    src: select_atom(args[i], locals)?
+                })
+            }
+            let sym = asm_call_symbol(name)?
+            out.push(Instr.Call { label: sym, arity: args.len() })
+            if dst != (Operand.Reg { name: "d0" }) {
+                out.push(Instr.Fmov { dst: dst.clone(), src: Operand.Reg { name: "d0" } })
+            }
+        }
+        .List { .. } | .Lambda { .. } | .CallExpr { .. } => {
+            fail EvalError { msg: "ARM64 codegen supports Num/Bool programs (lists and closures run on the Sang VM)" }
+        }
+    }
+}
+
+fn collect_cfg_locals(params: Vec<str>, graph: CfgGraph) -> Set<str> {
+    let locals: Set<str> = Set.new()
+    for i in 0..params.len() {
+        let _ = locals.insert(params[i].clone())
+    }
+    for i in 0..graph.blocks.len() {
+        let blk = graph.blocks[i]
+        for j in 0..blk.assigns.len() {
+            let _ = locals.insert(blk.assigns[j].dst.clone())
+        }
+    }
+    locals
+}
+
+pub fn select_instructions(name: str, params: Vec<str>, graph: CfgGraph) -> AsmFn fails { EvalError } {
+    if params.len() > 8 {
+        fail EvalError { msg: "ARM64 ABI supports up to 8 register parameters" }
+    }
+    let locals = collect_cfg_locals(params, graph)
+    let asm_blocks: Vec<AsmBlock> = []
+
+    for i in 0..graph.blocks.len() {
+        let blk = graph.blocks[i]
+        let instrs: Vec<Instr> = []
+
+        if blk.label == "start" {
+            for p in 0..params.len() {
+                instrs.push(Instr.Fmov {
+                    dst: Operand.Var { name: params[p].clone() }
+                    src: Operand.Reg { name: "d$p" }
+                })
+            }
+        }
+
+        for j in 0..blk.assigns.len() {
+            let a = blk.assigns[j]
+            select_rhs(mut instrs, Operand.Var { name: a.dst.clone() }, a.rhs, locals)?
+        }
+
+        match blk.term {
+            .Return { value } => {
+                select_rhs(mut instrs, Operand.Reg { name: "d0" }, value, locals)?
+                instrs.push(Instr.B { target: "conclusion" })
+            }
+            .Goto { label } => {
+                instrs.push(Instr.B { target: label.clone() })
+            }
+            .Branch { cond, then_label, else_label } => {
+                instrs.push(Instr.Cbnz { cond: select_atom(cond, locals)?, target: then_label.clone() })
+                instrs.push(Instr.B { target: else_label.clone() })
+            }
+        }
+
+        asm_blocks.push(AsmBlock { label: blk.label.clone(), instrs })
+    }
+
+    AsmFn {
+        name: name.clone()
+        params: params.clone()
+        blocks: asm_blocks
+    }
+}
+
+pub fn AsmFn.format(f: AsmFn) -> str {
+    let out = "_sang_${f.name}:\n"
+    for i in 0..f.blocks.len() {
+        let blk = f.blocks[i]
+        out.push("  L_${blk.label}:\n")
+        for j in 0..blk.instrs.len() {
+            out.push("    ${blk.instrs[j].format()}\n")
+        }
+    }
+    out
+}

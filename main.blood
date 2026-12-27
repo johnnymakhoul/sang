@@ -7,7 +7,7 @@ pub enum Step {
 }
 
 fn help_text() -> str {
-    "Sang — prefix language compiler & GC VM (Lex -> Parse -> Sema -> Uniquify -> ANF -> CFG -> Opt -> IR -> VM / C)\n  Expressions:  + 2 2, \"hello\", [1 2 3], true, false, not == 1 2\n  Conditionals: if <= n 1 n + fib - n 1 fib - n 2   (ops: < > <= >= == != not)\n  Variables:    let x + 2 3   or   = x [1 2 3]   (built-ins: ans, pi, e, tau)\n  Functions:    defn sq x * x x   |   fn x * x x   |   call f x   |   (call f a b)\n  Strings/List: concat, len, cons, head, tail, nth, empty\n  Math:         neg, abs, sqrt, pow, min, max, sin, cos, tan, ln, log10, floor, ceil, round\n  Commands:     :ast  :type  :uniq  :anf  :cfg  :opt  :ir  :emit  :vars  :fns  :heap  :gc  :clear  :help  :quit\n"
+    "Sang — prefix language compiler & GC VM (Lex -> Parse -> Sema -> Uniquify -> ANF -> CFG -> ARM64)\n  Expressions:  + 2 2, \"hello\", [1 2 3], true, false, not == 1 2\n  Conditionals: if <= n 1 n + fib - n 1 fib - n 2   (ops: < > <= >= == != not)\n  Variables:    let x + 2 3   or   = x [1 2 3]   (built-ins: ans, pi, e, tau)\n  Functions:    defn sq x * x x   |   fn x * x x   |   call f x   |   (call f a b)\n  Strings/List: concat, len, cons, head, tail, nth, empty\n  Math:         neg, abs, sqrt, pow, min, max, sin, cos, tan, ln, log10, floor, ceil, round\n  Commands:     :ast  :type  :uniq  :anf  :cfg  :asm  :opt  :ir  :emit  :vars  :fns  :heap  :gc  :clear  :help  :quit\n"
 }
 
 fn format_vars(env: Env) -> str {
@@ -146,6 +146,43 @@ pub fn eval_line(mut env: Env, raw: str) -> Step {
             .Eval { expr } => return Step.Output { text: explicate_anf(anf_expr(expr)).format() }
             .Assign { name, expr } => return Step.Output { text: "# let $name\n${explicate_anf(anf_expr(expr)).format()}" }
         }
+    }
+    if line.starts_with(":asm ") {
+        let src = line[5..line.len()].trim()
+        if env.fns.get_view(src) is .Some(def) {
+            let cf = cfg_fn(anf_fn(uniquify_fn(def)))
+            let af = select_instructions(cf.name, cf.params, cf.graph) catch {
+                err => return Step.Output { text: format_error(src, err) }
+            }
+            return Step.Output { text: af.format() }
+        }
+        let stmt = parse_with(src, env.arities()) catch {
+            err => return Step.Output { text: format_error(src, err) }
+        }
+        let _ = check_stmt(env.symbols(), stmt) catch {
+            err => return Step.Output { text: format_error(src, err) }
+        }
+        let af = match uniquify_stmt(stmt) {
+            .DefFn { def } => {
+                let cf = cfg_fn(anf_fn(def))
+                select_instructions(cf.name, cf.params, cf.graph) catch {
+                    err => return Step.Output { text: format_error(src, err) }
+                }
+            }
+            .Eval { expr } => {
+                let g = explicate_anf(anf_expr(expr))
+                select_instructions("entry", [], g) catch {
+                    err => return Step.Output { text: format_error(src, err) }
+                }
+            }
+            .Assign { name, expr } => {
+                let g = explicate_anf(anf_expr(expr))
+                select_instructions(name, [], g) catch {
+                    err => return Step.Output { text: format_error(src, err) }
+                }
+            }
+        }
+        return Step.Output { text: af.format() }
     }
     if line.starts_with(":opt ") {
         let src = line[5..line.len()].trim()
@@ -763,6 +800,33 @@ test "CFG pass lowers ANF conditionals and join blocks into basic blocks" {
             assert text.contains("tmp.1 = 10\n  goto block_0\n")
             assert text.contains("tmp.1 = 20\n  goto block_0\n")
             assert text.contains("block_0:\n  return (+ 1 tmp.1)\n")
+        }
+        _ => assert false
+    }
+}
+
+test "ARM64 instruction selection lowers CFG to pseudo-ARM64" {
+    let env = Env {}
+    let _ = eval_expr(mut env, "defn fib n if <= n 1 n + fib - n 1 fib - n 2")?
+
+    match eval_line(mut env, ":asm fib") {
+        Step.Output { text } => {
+            assert text.contains("_sang_fib:\n")
+            assert text.contains("fmov n.0, d0\n")
+            assert text.contains("fcmp n.0, #1.0\n")
+            assert text.contains("cset tmp.0, le\n")
+            assert text.contains("cbnz tmp.0, L_block_0\n")
+            assert text.contains("bl _sang_fib\n")
+            assert text.contains("fadd d0, tmp.2, tmp.4\n")
+            assert text.contains("b L_conclusion\n")
+        }
+        _ => assert false
+    }
+
+    match eval_line(mut env, ":asm * + 2 3 4") {
+        Step.Output { text } => {
+            assert text.contains("fadd tmp.0, #2.0, #3.0\n")
+            assert text.contains("fmul d0, tmp.0, #4.0\n")
         }
         _ => assert false
     }
